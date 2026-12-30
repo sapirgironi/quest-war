@@ -217,12 +217,15 @@
       <span class="stat-gold" id="resGold">◆ 1200</span>
       <span class="stat-pwr ok" id="resPower">⚡ 30/170</span>
       <span id="resUnits">צבא 3</span>
+      <span id="resBuildings" style="color:#cbd5e1;">מבנים 3</span>
+      <span id="resEnemyHp" style="color:#fca5a5;">אויב 100%</span>
       <span id="waveTimer" style="color:#fda4af;">גל 1 בעוד 1:30</span>
     </div>
     <div class="hud-group glass">
       <span id="matchTitle" style="color:#cbd5e1;">⚡ לגיון הברק</span>
       <span id="clockLabel">⏱ 0:00</span>
       <button class="icon-btn vr-pill" id="hudVrBtn" type="button">🥽 VR</button>
+      <button class="icon-btn" id="vrPreviewBtn" type="button" title="הצג את שולחן הכפתורים של הקווסט">👁 תצוגת קווסט</button>
       <button class="icon-btn" id="moveModeBtn" type="button" title="הזזת בתים ויחידות עם היד/עכבר">✋ הזז מבנים</button>
       <button class="icon-btn" id="speedBtn" type="button">×1</button>
       <button class="icon-btn" id="pauseBtn" type="button">❚❚</button>
@@ -668,23 +671,28 @@
     let vrHudCtx = null;
     let vrHudTex = null;
 
-    function makeTextTexture(text, subtext, bg, border) {
+    let vrTab = 'build';
+    let vrPreviewMode = false;
+    let vrPanelMinimized = false;
+
+    function makeTextTexture(text, subtext, bg, border, active = false) {
       const c = document.createElement('canvas');
       c.width = 256; c.height = 128;
       const ctx = c.getContext('2d');
-      ctx.fillStyle = bg || '#1e293b';
+      // Rounded translucent glass card style matching the VR concept!
+      ctx.fillStyle = active ? 'rgba(21, 128, 61, 0.96)' : (bg || 'rgba(15, 23, 42, 0.92)');
       ctx.fillRect(0, 0, 256, 128);
-      ctx.strokeStyle = border || '#60a5fa';
-      ctx.lineWidth = 8;
+      ctx.strokeStyle = active ? '#4ade80' : (border || '#38bdf8');
+      ctx.lineWidth = active ? 9 : 6;
       ctx.strokeRect(4, 4, 248, 120);
-      ctx.fillStyle = '#ffffff';
-      ctx.font = 'bold 40px sans-serif';
+      ctx.fillStyle = '#f8fafc';
+      ctx.font = 'bold 34px sans-serif';
       ctx.textAlign = 'center';
-      ctx.fillText(text, 128, 60);
+      ctx.fillText(text, 128, 56);
       if (subtext) {
         ctx.fillStyle = '#facc15';
-        ctx.font = 'bold 28px sans-serif';
-        ctx.fillText(subtext, 128, 102);
+        ctx.font = 'bold 26px sans-serif';
+        ctx.fillText(subtext, 128, 100);
       }
       const tex = new THREE.CanvasTexture(c);
       tex.needsUpdate = true;
@@ -695,64 +703,156 @@
       clearGroup(vrPanelGroup);
       vrPanelButtons.length = 0;
 
-      // Floating status banner above the south edge of the table
+      // Floating dark-slate 2-row status banner above the dock
       vrHudCanvas = document.createElement('canvas');
-      vrHudCanvas.width = 512; vrHudCanvas.height = 96;
+      vrHudCanvas.width = 1024; vrHudCanvas.height = 168;
       vrHudCtx = vrHudCanvas.getContext('2d');
       vrHudTex = new THREE.CanvasTexture(vrHudCanvas);
       const statusMesh = new THREE.Mesh(
-        new THREE.PlaneGeometry(34, 6.0),
+        new THREE.PlaneGeometry(54, 8.8),
         new THREE.MeshBasicMaterial({ map: vrHudTex, side: THREE.DoubleSide })
       );
-      statusMesh.position.set(0, 8.5, HALF + 2.5);
+      statusMesh.position.set(0, vrPanelMinimized ? 8.2 : 16.0, HALF + 1.8);
       statusMesh.rotation.x = -0.35;
       vrPanelGroup.add(statusMesh);
 
-      const items = [
-        { label: '⚡ כוח', sub: '◆200', color: '#1e3a8a', action: () => setBuildMode('power') },
-        { label: '🏭 זיקוק', sub: '◆350', color: '#1e3a8a', action: () => setBuildMode('refinery') },
-        { label: '🏕 צריף', sub: '◆300', color: '#1e3a8a', action: () => setBuildMode('barracks') },
-        { label: '🏗 מפעל', sub: '◆500', color: '#1e3a8a', action: () => setBuildMode('factory') },
-        { label: '🗼 מגדל', sub: '◆250', color: '#0f766e', action: () => setBuildMode('turret') },
-        { label: '⚡ טסלה', sub: '◆400', color: '#0f766e', action: () => setBuildMode('tesla') },
-        { label: '💂 חייל', sub: '◆80', color: '#166534', action: () => trainUnit('soldier') },
-        { label: '🛡 טנק', sub: '◆260', color: '#166534', action: () => trainUnit('lightTank') },
-        { label: '💣 תקיפה', sub: '◆250', color: '#7f1d1d', action: () => setBuildMode('airstrike') },
-        { label: '🪂 הצנחה', sub: '◆200', color: '#14532d', action: () => setBuildMode('paradrop') },
-        { label: '⚔ התקף', sub: 'כולם', color: '#991b1b', action: () => orderAll('attack') },
-        { label: '✨ כוח', sub: 'מיוחד', color: '#9a3412', action: () => { if (selectedArmy.id === 'steel') triggerSpecialPower(0, 0); else setBuildMode('special'); } },
-        { label: '🔍+', sub: 'זום', color: '#334155', action: () => { worldRoot.scale.setScalar(Math.min(0.18, worldRoot.scale.x * 1.18)); } },
-        { label: '🔍−', sub: 'הרחק', color: '#334155', action: () => { worldRoot.scale.setScalar(Math.max(0.028, worldRoot.scale.x * 0.85)); } }
-      ];
+      // Minimize / Expand toggle button right beside the status bar!
+      const minTex = makeTextTexture(vrPanelMinimized ? '▲ פתח תפריט' : '▼ מזער תפריט', '', 'rgba(30,41,59,0.96)', '#c084fc', vrPanelMinimized);
+      const minBtn = new THREE.Mesh(
+        new THREE.BoxGeometry(12.5, 3.6, 0.6),
+        new THREE.MeshBasicMaterial({ map: minTex })
+      );
+      minBtn.position.set(0, vrPanelMinimized ? 2.4 : 10.6, HALF + 2.5);
+      minBtn.rotation.x = -0.45;
+      vrPanelGroup.add(minBtn);
+      vrPanelButtons.push({
+        mesh: minBtn,
+        action: () => {
+          vrPanelMinimized = !vrPanelMinimized;
+          buildVRCommandTable();
+          drawVRStatusBanner();
+        }
+      });
 
-      const btnW = 5.9, gap = 0.52;
-      const startX = -((items.length - 1) * (btnW + gap)) / 2;
-      items.forEach((it, idx) => {
-        const tex = makeTextTexture(it.label, it.sub, it.color, '#94a3b8');
+      if (vrPanelMinimized) return;
+
+      // Top Tab Bar: בנייה | צבא | פיקוד ו-VR
+      const tabs = [
+        { id: 'build', label: '🏗 בנייה (16)' },
+        { id: 'army',  label: '⚔ צבא (16)' },
+        { id: 'cmd',   label: '🚀 פיקוד ו-VR' }
+      ];
+      const tabW = 13.0, tabGap = 1.2;
+      const tabStartX = -((tabs.length - 1) * (tabW + tabGap)) / 2;
+      tabs.forEach((t, idx) => {
+        const tex = makeTextTexture(t.label, '', 'rgba(15,23,42,0.94)', '#38bdf8', vrTab === t.id);
         const mesh = new THREE.Mesh(
-          new THREE.BoxGeometry(btnW, 3.6, 0.55),
+          new THREE.BoxGeometry(tabW, 3.0, 0.55),
           new THREE.MeshBasicMaterial({ map: tex })
         );
-        mesh.position.set(startX + idx * (btnW + gap), 2.8, HALF + 4.0);
-        mesh.rotation.x = -0.6;
+        mesh.position.set(tabStartX + idx * (tabW + tabGap), 7.2, HALF + 2.9);
+        mesh.rotation.x = -0.48;
+        vrPanelGroup.add(mesh);
+        vrPanelButtons.push({ mesh, action: () => { vrTab = t.id; buildVRCommandTable(); drawVRStatusBanner(); } });
+      });
+
+      let items = [];
+      if (vrTab === 'build') {
+        items = Object.entries(BUILDINGS).filter(([, d]) => d.buildable).map(([key, def]) => ({
+          label: `${def.emoji} ${def.name}`,
+          sub: `◆ ${def.cost}`,
+          color: (key === 'bunker' || key === 'turret' || key === 'tesla' || key === 'aa') ? 'rgba(15,118,110,0.92)' :
+                 (key === 'wall' || key === 'gate') ? 'rgba(51,65,85,0.92)' : 'rgba(30,58,138,0.92)',
+          action: () => { setBuildMode(key); showToast(`נבחר ${def.name} — שחרר על השולחן!`); }
+        }));
+      } else if (vrTab === 'army') {
+        items = Object.entries(UNITS).map(([key, def]) => ({
+          label: `${def.emoji} ${key === 'heavyTank' ? selectedArmy.tankName : def.name}`,
+          sub: `◆ ${def.cost}`,
+          color: def.isAir ? 'rgba(107,33,168,0.92)' : 'rgba(22,101,52,0.92)',
+          action: () => trainUnit(key)
+        }));
+      } else {
+        items = [
+          { label: '💣 איירסטרייק', sub: '◆ 250', color: 'rgba(127,29,29,0.92)', action: () => setBuildMode('airstrike') },
+          { label: '🪂 הצנחת חיילים', sub: '◆ 200', color: 'rgba(20,83,45,0.92)', action: () => setBuildMode('paradrop') },
+          { label: '🛡 מסך ברזל', sub: 'חסינות', color: 'rgba(30,64,175,0.92)', action: () => { if (ironCurtainCd > 0) { showToast(`מסך ברזל נטען (${Math.ceil(ironCurtainCd)}ש׳)`); return; } ironCurtainTimer = 12; ironCurtainCd = 60; playSfx('special'); showToast('🛡 מסך ברזל פעיל ל-12 שניות!'); } },
+          { label: '✨ כוח מיוחד', sub: selectedArmy.specialName, color: 'rgba(154,52,18,0.92)', action: () => { if (selectedArmy.id === 'steel') triggerSpecialPower(0, 0); else setBuildMode('special'); } },
+          { label: '⚔ התקף בסיס', sub: 'כל הצבא', color: 'rgba(153,27,27,0.92)', action: () => orderAll('attack') },
+          { label: '🏠 חזור לבסיס', sub: 'הגנה', color: 'rgba(51,65,85,0.92)', action: () => orderAll('defend') },
+          { label: '🔍+ זום פנימה', sub: 'הגדל', color: 'rgba(51,65,85,0.92)', action: () => { worldRoot.scale.setScalar(Math.min(0.18, worldRoot.scale.x * 1.18)); } },
+          { label: '🔍− זום החוצה', sub: 'הקטן', color: 'rgba(51,65,85,0.92)', action: () => { worldRoot.scale.setScalar(Math.max(0.022, worldRoot.scale.x * 0.85)); } }
+        ];
+      }
+
+      const perRow = Math.ceil(items.length / 2);
+      const btnW = Math.min(9.2, 74 / Math.max(4, perRow));
+      const gap = 0.7;
+      items.forEach((it, idx) => {
+        const row = Math.floor(idx / perRow);
+        const col = idx % perRow;
+        const rowCount = row === 0 ? perRow : (items.length - perRow);
+        const rowStartX = -((rowCount - 1) * (btnW + gap)) / 2;
+        const tex = makeTextTexture(it.label, it.sub, it.color, '#64748b');
+        const mesh = new THREE.Mesh(
+          new THREE.BoxGeometry(btnW, 3.4, 0.52),
+          new THREE.MeshBasicMaterial({ map: tex })
+        );
+        mesh.position.set(rowStartX + col * (btnW + gap), row === 0 ? 3.8 : 0.0, HALF + (row === 0 ? 4.0 : 5.4));
+        mesh.rotation.x = -0.58;
         vrPanelGroup.add(mesh);
         vrPanelButtons.push({ mesh, action: it.action });
       });
     }
 
-    function updateVRStatusCanvas() {
-      if (!vrHudCtx || !vrActive) return;
+    function drawVRStatusBanner() {
+      if (!vrHudCtx || !vrHudTex) return;
       const pw = getPowerStats('player');
-      vrHudCtx.fillStyle = 'rgba(15, 23, 42, 0.94)';
-      vrHudCtx.fillRect(0, 0, 512, 96);
-      vrHudCtx.strokeStyle = '#a855f7';
-      vrHudCtx.lineWidth = 4;
-      vrHudCtx.strokeRect(2, 2, 508, 92);
-      vrHudCtx.fillStyle = '#facc15';
+      const unitCount = units.filter(u => u.team === 'player').length;
+      const bldCount = buildings.filter(b => b.team === 'player').length;
+      const enemyCmd = buildings.find(b => b.team === 'enemy' && b.type === 'command');
+      const enemyHpPct = enemyCmd ? Math.max(0, Math.round((enemyCmd.hp / enemyCmd.hpMax) * 100)) : 0;
+
+      vrHudCtx.fillStyle = 'rgba(15, 23, 42, 0.96)';
+      vrHudCtx.fillRect(0, 0, 1024, 168);
+      vrHudCtx.strokeStyle = pw.ok ? '#38bdf8' : '#ef4444';
+      vrHudCtx.lineWidth = 6;
+      vrHudCtx.strokeRect(3, 3, 1018, 162);
+
+      // Divider line
+      vrHudCtx.strokeStyle = 'rgba(148,163,184,0.3)';
+      vrHudCtx.lineWidth = 2;
+      vrHudCtx.beginPath(); vrHudCtx.moveTo(24, 84); vrHudCtx.lineTo(1000, 84); vrHudCtx.stroke();
+
+      // Row 1: Money | Power | Units | Buildings | Clock
       vrHudCtx.font = 'bold 34px sans-serif';
       vrHudCtx.textAlign = 'center';
-      vrHudCtx.fillText(`◆ ${Math.floor(credits)}   |   ⚡ ${pw.used}/${pw.prod}   |   גל ${waveNum} (${fmtTime(nextWaveTime)})`, 256, 58);
+      vrHudCtx.fillStyle = '#facc15';
+      vrHudCtx.fillText(`◆ ${Math.floor(credits)}`, 125, 54);
+      vrHudCtx.fillStyle = pw.ok ? '#38bdf8' : '#f87171';
+      vrHudCtx.fillText(`⚡ ${pw.used}/${pw.prod}${pw.ok ? '' : ' !'}`, 335, 54);
+      vrHudCtx.fillStyle = '#86efac';
+      vrHudCtx.fillText(`צבא: ${unitCount}`, 540, 54);
+      vrHudCtx.fillStyle = '#cbd5e1';
+      vrHudCtx.fillText(`מבנים: ${bldCount}`, 730, 54);
+      vrHudCtx.fillStyle = '#e2e8f0';
+      vrHudCtx.fillText(`⏱ ${fmtTime(elapsed)}`, 915, 54);
+
+      // Row 2: Matchup | Wave Timer | Enemy CC HP | Special / Iron Curtain status
+      vrHudCtx.font = 'bold 30px sans-serif';
+      vrHudCtx.fillStyle = '#e2e8f0';
+      vrHudCtx.fillText(`${selectedArmy.emoji} ${selectedArmy.name} ⚔ ${enemyArmy.emoji} ${enemyArmy.name}`, 285, 134);
+      vrHudCtx.fillStyle = '#fda4af';
+      vrHudCtx.fillText(`גל ${waveNum}: ${fmtTime(nextWaveTime)} | אויב ${enemyHpPct}%`, 690, 134);
+      vrHudCtx.fillStyle = ironCurtainTimer > 0 ? '#60a5fa' : (specialCooldown <= 0 ? '#4ade80' : '#94a3b8');
+      vrHudCtx.fillText(ironCurtainTimer > 0 ? `🛡 ${Math.ceil(ironCurtainTimer)}ש׳` : (specialCooldown <= 0 ? '✨ מוכן' : `✨ ${Math.ceil(specialCooldown)}ש׳`), 940, 134);
+
       vrHudTex.needsUpdate = true;
+    }
+
+    function updateVRStatusCanvas() {
+      if (!vrActive && !vrPreviewMode) return;
+      drawVRStatusBanner();
     }
 
     // --- WebXR Controllers + Bare Hand Tracking (Quest 3!) ---
@@ -1046,6 +1146,16 @@
           showToast('יצאת ממצב VR');
         });
 
+        // Quest 3 bare-hand pinch ALWAYS fires standard WebXR selectstart/selectend!
+        session.addEventListener('selectstart', (ev) => {
+          const idx = (ev.inputSource && ev.inputSource.handedness === 'left') ? 0 : 1;
+          handleVRPointerDown(idx, controllers[idx]);
+        });
+        session.addEventListener('selectend', (ev) => {
+          const idx = (ev.inputSource && ev.inputSource.handedness === 'left') ? 0 : 1;
+          handleVRPointerUp(idx);
+        });
+
         renderer.xr.setReferenceSpaceType('local');
         await renderer.xr.setSession(session);
         vrActive = true;
@@ -1077,7 +1187,7 @@
     function tryGrabAt(x, z, sourceTag) {
       // Friendly buildings first
       for (const b of buildings) {
-        if (b.team === 'player' && Math.hypot(b.x - x, b.z - z) < b.size * 0.72) {
+        if (b.team === 'player' && Math.hypot(b.x - x, b.z - z) < Math.max(2.4, b.size * 1.15)) {
           grabbedEntity = { ent: b, isBuilding: true, origX: b.x, origZ: b.z, source: sourceTag };
           b.mesh.position.y = 2.4;
           dropRing.visible = true;
@@ -1093,7 +1203,7 @@
       }
       // Friendly units
       for (const u of units) {
-        if (u.team === 'player' && Math.hypot(u.x - x, u.z - z) < u.size + 0.9) {
+        if (u.team === 'player' && Math.hypot(u.x - x, u.z - z) < u.size + 1.85) {
           grabbedEntity = { ent: u, isBuilding: false, origX: u.x, origZ: u.z, source: sourceTag };
           u.mesh.position.y = 2.2;
           dropRing.visible = true;
@@ -2136,6 +2246,9 @@
       pwEl.textContent = `⚡ ${pw.used}/${pw.prod}`;
       pwEl.className = 'stat-pwr ' + (pw.ok ? 'ok' : 'low');
       document.getElementById('resUnits').textContent = `צבא ${units.filter(u => u.team === 'player').length}`;
+      document.getElementById('resBuildings').textContent = `מבנים ${buildings.filter(b => b.team === 'player').length}`;
+      const eCmd = buildings.find(b => b.team === 'enemy' && b.type === 'command');
+      document.getElementById('resEnemyHp').textContent = `פיקוד אויב ${eCmd ? Math.max(0, Math.round((eCmd.hp / eCmd.hpMax) * 100)) : 0}%`;
       document.getElementById('clockLabel').textContent = `⏱ ${fmtTime(elapsed)}`;
       document.getElementById('waveTimer').textContent = `גל ${waveNum} בעוד ${fmtTime(nextWaveTime)}`;
       const spBtn = document.getElementById('specialBtn');
@@ -2165,6 +2278,21 @@
     document.getElementById('playAgainBtn').addEventListener('click', startGame);
     document.getElementById('startVrBtn').addEventListener('click', toggleVR);
     document.getElementById('hudVrBtn').addEventListener('click', toggleVR);
+    document.getElementById('vrPreviewBtn').addEventListener('click', () => {
+      vrPreviewMode = !vrPreviewMode;
+      vrPanelGroup.visible = vrPreviewMode || vrActive;
+      document.getElementById('vrPreviewBtn').classList.toggle('active-mode', vrPreviewMode);
+      if (vrPreviewMode) {
+        buildVRCommandTable();
+        // Force status banner render even outside WebXR
+        drawVRStatusBanner();
+        camTarget.set(0, 4, HALF - 6);
+        setZoom(62);
+        showToast('מציג את תפריט ה-3D של הקווסט — לחץ על הכפתורים בקצה השולחן!');
+      } else {
+        showToast('תצוגת קווסט כובתה');
+      }
+    });
     document.getElementById('moveModeBtn').addEventListener('click', toggleMoveMode);
     function toggleBoxSelectMode() {
       boxSelectMode = !boxSelectMode;
@@ -2412,6 +2540,17 @@
       if (!isDragging) return;
       isDragging = false;
       if (!dragMoved && !vrActive) {
+        if (vrPanelGroup.visible) {
+          const rect = canvas.getBoundingClientRect();
+          pointerNdc.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+          pointerNdc.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+          raycaster.setFromCamera(pointerNdc, camera);
+          const btnHits = raycaster.intersectObjects(vrPanelButtons.map(b => b.mesh), false);
+          if (btnHits.length) {
+            const found = vrPanelButtons.find(b => b.mesh === btnHits[0].object);
+            if (found) { playSfx('build'); found.action(); return; }
+          }
+        }
         const pt = getGroundPointFromPointer(e.clientX, e.clientY);
         if (pt) handleWorldAction(pt.x, pt.z);
       }
