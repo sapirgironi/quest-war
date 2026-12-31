@@ -811,6 +811,7 @@
           { label: '↻ סובב בית', sub: '45°', color: 'rgba(15,118,110,0.94)', action: () => rotateBuildingStep(Math.PI / 4) },
           { label: '🗑 מחק מבנה', sub: 'החזר 80%', color: 'rgba(127,29,29,0.94)', action: () => deleteSelectedBuilding() },
           { label: '📤 פנה בונקר', sub: 'הוצא חיילים', color: 'rgba(51,65,85,0.94)', action: () => { if (selectedBunker) evacuateSingleBunker(selectedBunker); else evacuateAllBunkers(); } },
+          { label: vrBoxSelectMode ? '✓ מצב ריבוע פעיל' : '⬚ בחירת ריבוע', sub: 'בחר קבוצה', color: vrBoxSelectMode ? 'rgba(22,101,52,0.96)' : 'rgba(30,64,175,0.94)', action: () => { vrBoxSelectMode = !vrBoxSelectMode; buildVRCommandTable(); showToast(vrBoxSelectMode ? 'גרור ריבוע עם יד ימין לבחירת קבוצה!' : 'בחירת ריבוע בוטלה'); } },
           { label: '✖ בטל בנייה', sub: 'יד חופשית', color: 'rgba(71,85,105,0.94)', action: () => { buildMode = null; ghostMesh.visible = false; showToast('יד חופשית — תפוס והזז בתים!'); } }
         ];
       }
@@ -935,6 +936,9 @@
           else { selectAllCombatUnits(); }
         });
 
+        ctrl.addEventListener('connected', (ev) => {
+          if (ev.data && ev.data.handedness) ctrl.userData.handedness = ev.data.handedness;
+        });
         cameraRig.add(ctrl);
         controllers.push(ctrl);
 
@@ -951,17 +955,39 @@
           'ring-finger-metacarpal', 'ring-finger-phalanx-proximal', 'ring-finger-phalanx-intermediate', 'ring-finger-phalanx-distal', 'ring-finger-tip',
           'pinky-finger-metacarpal', 'pinky-finger-phalanx-proximal', 'pinky-finger-phalanx-intermediate', 'pinky-finger-phalanx-distal', 'pinky-finger-tip'
         ];
-        const jointMat = new THREE.MeshStandardMaterial({ color: i === 1 ? 0x38bdf8 : 0xc084fc, emissive: i === 1 ? 0x0369a1 : 0x6b21a8, emissiveIntensity: 0.7, roughness: 0.25, metalness: 0.6 });
+        const handColor = i === 1 ? 0x38bdf8 : 0xc084fc;
+        const jointMat = new THREE.MeshStandardMaterial({ color: handColor, emissive: i === 1 ? 0x0284c7 : 0x7e22ce, emissiveIntensity: 0.85, roughness: 0.22, metalness: 0.55, transparent: true, opacity: 0.92 });
+        const boneMat = new THREE.MeshBasicMaterial({ color: handColor, transparent: true, opacity: 0.82 });
         trackedJoints.forEach(name => {
-          const rad = name === 'wrist' ? 0.022 : (name.endsWith('tip') ? 0.011 : 0.0085);
+          const rad = name === 'wrist' ? 0.026 : (name.endsWith('tip') ? 0.014 : 0.0105);
           const m = new THREE.Mesh(new THREE.SphereGeometry(rad, 8, 8), jointMat);
           m.visible = false;
           hand.add(m);
           jointDots[name] = m;
         });
-        const pinchCursor = createHandVisual(i === 1 ? 0x38bdf8 : 0xc084fc);
+        const palmMesh = new THREE.Mesh(new THREE.BoxGeometry(0.074, 0.024, 0.086), jointMat);
+        palmMesh.visible = false;
+        hand.add(palmMesh);
+        const fingerChains = [
+          ['wrist', 'thumb-metacarpal', 'thumb-phalanx-proximal', 'thumb-phalanx-distal', 'thumb-tip'],
+          ['wrist', 'index-finger-metacarpal', 'index-finger-phalanx-proximal', 'index-finger-phalanx-intermediate', 'index-finger-phalanx-distal', 'index-finger-tip'],
+          ['wrist', 'middle-finger-metacarpal', 'middle-finger-phalanx-proximal', 'middle-finger-phalanx-intermediate', 'middle-finger-phalanx-distal', 'middle-finger-tip'],
+          ['wrist', 'ring-finger-metacarpal', 'ring-finger-phalanx-proximal', 'ring-finger-phalanx-intermediate', 'ring-finger-phalanx-distal', 'ring-finger-tip'],
+          ['wrist', 'pinky-finger-metacarpal', 'pinky-finger-phalanx-proximal', 'pinky-finger-phalanx-intermediate', 'pinky-finger-phalanx-distal', 'pinky-finger-tip']
+        ];
+        const bonePairs = [];
+        const boneGeo = new THREE.CylinderGeometry(0.0068, 0.0078, 1, 6);
+        fingerChains.forEach(chain => {
+          for (let ci = 0; ci < chain.length - 1; ci++) {
+            const bm = new THREE.Mesh(boneGeo, boneMat);
+            bm.visible = false;
+            hand.add(bm);
+            bonePairs.push({ a: chain[ci], b: chain[ci + 1], mesh: bm });
+          }
+        });
+        const pinchCursor = createHandVisual(handColor);
         scene.add(pinchCursor);
-        handVisuals.push({ hand, jointDots, pinchCursor });
+        handVisuals.push({ hand, jointDots, palmMesh, bonePairs, pinchCursor });
         cameraRig.add(hand);
         vrHands.push(hand);
       }
@@ -999,15 +1025,54 @@
     }
 
     let lastVrClickMs = 0;
-    let worldDragState = null; // { idx, startHandWorld, startTablePos }
+    let worldDragState = null; // { idx, handed, startHandWorld, startTablePos }
+    let vrBoxSelectMode = false;
+    let vrBoxSelectState = null; // { startX, startZ, endX, endZ, handed, idx }
+    const vrBoxGroup = new THREE.Group();
+    vrBoxGroup.visible = false;
+    const vrBoxFill = new THREE.Mesh(
+      new THREE.PlaneGeometry(1, 1),
+      new THREE.MeshBasicMaterial({ color: 0x4ade80, transparent: true, opacity: 0.28, side: THREE.DoubleSide, depthWrite: false })
+    );
+    vrBoxFill.rotation.x = -Math.PI / 2;
+    const vrBoxBorderGeo = new THREE.BufferGeometry().setFromPoints([
+      new THREE.Vector3(-0.5, 0.02, -0.5),
+      new THREE.Vector3(0.5, 0.02, -0.5),
+      new THREE.Vector3(0.5, 0.02, 0.5),
+      new THREE.Vector3(-0.5, 0.02, 0.5)
+    ]);
+    const vrBoxBorder = new THREE.LineLoop(vrBoxBorderGeo, new THREE.LineBasicMaterial({ color: 0x86efac }));
+    vrBoxGroup.add(vrBoxFill, vrBoxBorder);
+    worldRoot.add(vrBoxGroup);
 
-    function handleVRPointerDown(idx, sourceObj, directLocalPt = null) {
+    function updateVRBoxVisual(x1, z1, x2, z2) {
+      const w = Math.max(0.4, Math.abs(x2 - x1));
+      const d = Math.max(0.4, Math.abs(z2 - z1));
+      vrBoxGroup.visible = true;
+      vrBoxGroup.position.set((x1 + x2) * 0.5, 0.22, (z1 + z2) * 0.5);
+      vrBoxGroup.scale.set(w, 1, d);
+    }
+
+    function triggerVRHaptic(handed, intensity = 0.6, durationMs = 60) {
+      try {
+        const s = renderer.xr.getSession();
+        if (!s) return;
+        for (const src of s.inputSources) {
+          if (src && src.handedness === handed && src.gamepad && src.gamepad.hapticActuators && src.gamepad.hapticActuators[0]) {
+            src.gamepad.hapticActuators[0].pulse(intensity, durationMs);
+          }
+        }
+      } catch (e) {}
+    }
+
+    function handleVRPointerDown(idx, sourceObj, directLocalPt = null, forcedHandedness = null) {
       unlockAudio();
       if (!gameStarted || gameOver) return;
       const nowMs = performance.now();
       if (nowMs - lastVrClickMs < 220) return; // Prevent double-firing on Quest 3 pinch!
       lastVrClickMs = nowMs;
-      const srcTag = 'vr' + idx;
+      const handed = forcedHandedness || (sourceObj && sourceObj.userData && sourceObj.userData.handedness) || (idx === 0 ? 'left' : 'right');
+      const srcTag = 'vr_' + handed;
 
       if (!directLocalPt) {
         const hit = getHitFromRaySource(sourceObj);
@@ -1038,14 +1103,22 @@
         return;
       }
 
+      // VR 3D Box-Select drag mode: start glowing green selection rectangle!
+      if (vrBoxSelectMode && handed === 'right') {
+        vrBoxSelectState = { startX: directLocalPt.x, startZ: directLocalPt.z, endX: directLocalPt.x, endZ: directLocalPt.z, handed, idx };
+        updateVRBoxVisual(directLocalPt.x, directLocalPt.z, directLocalPt.x, directLocalPt.z);
+        triggerVRHaptic(handed, 0.4, 35);
+        return;
+      }
+
       // Try grabbing a friendly building OR unit directly with your hand!
       const grab = tryGrabAt(directLocalPt.x, directLocalPt.z, srcTag);
       if (!grab) {
-        // Left hand grab on empty space => God-hand pull/move the entire tabletop world!
-        if (idx === 0 && sourceObj) {
+        // STRICTLY Left hand grab on empty space => pull/move the entire tabletop world! Right hand => command!
+        if (handed === 'left' && sourceObj) {
           const hw = new THREE.Vector3();
           sourceObj.getWorldPosition(hw);
-          worldDragState = { idx, startHandWorld: hw, startTablePos: worldRoot.position.clone() };
+          worldDragState = { idx, handed, startHandWorld: hw, startTablePos: worldRoot.position.clone() };
         } else {
           // Right hand tap on empty ground/enemy => command selected units
           handleWorldAction(directLocalPt.x, directLocalPt.z, false);
@@ -1053,12 +1126,39 @@
       }
     }
 
-    function handleVRPointerUp(idx) {
-      const srcTag = 'vr' + idx;
-      if (worldDragState && worldDragState.idx === idx) {
+    function handleVRPointerUp(idx, forcedHandedness = null) {
+      const handed = forcedHandedness || (idx === 0 ? 'left' : 'right');
+      const srcTag = 'vr_' + handed;
+      if (vrBoxSelectState && (vrBoxSelectState.handed === handed || vrBoxSelectState.idx === idx)) {
+        const minX = Math.min(vrBoxSelectState.startX, vrBoxSelectState.endX);
+        const maxX = Math.max(vrBoxSelectState.startX, vrBoxSelectState.endX);
+        const minZ = Math.min(vrBoxSelectState.startZ, vrBoxSelectState.endZ);
+        const maxZ = Math.max(vrBoxSelectState.startZ, vrBoxSelectState.endZ);
+        vrBoxGroup.visible = false;
+        vrBoxSelectState = null;
+        if (maxX - minX > 0.6 || maxZ - minZ > 0.6) {
+          selectedUnitIds.clear();
+          selectedBunker = null;
+          let cnt = 0;
+          units.forEach(u => {
+            if (u.team === 'player' && u.type !== 'harvester' && u.x >= minX && u.x <= maxX && u.z >= minZ && u.z <= maxZ) {
+              selectedUnitIds.add(u.id);
+              cnt++;
+            }
+          });
+          vrBoxSelectMode = false;
+          buildVRCommandTable();
+          triggerVRHaptic(handed, 0.65, 55);
+          playSfx(cnt > 0 ? 'pickup' : 'error');
+          showToast(cnt > 0 ? `נבחרו ${cnt} יחידות! לחץ במפה כדי לשלוח אותן` : 'לא נמצאו יחידות קרב בתוך הריבוע');
+        }
+        return;
+      }
+      if (worldDragState && (worldDragState.handed === handed || worldDragState.idx === idx)) {
         worldDragState = null;
       }
-      if (grabbedEntity && grabbedEntity.source === srcTag) {
+      if (grabbedEntity && (grabbedEntity.source === srcTag || grabbedEntity.source === 'vr' + idx)) {
+        triggerVRHaptic(handed, 0.45, 45);
         releaseGrabbedEntity();
       }
     }
@@ -1114,6 +1214,33 @@
               if (jName === 'thumb-tip') thumbTip = pose.transform.position;
               if (jName === 'index-finger-tip') indexTip = pose.transform.position;
             }
+            if (vis.palmMesh && vis.jointDots['wrist'] && vis.jointDots['wrist'].visible && vis.jointDots['middle-finger-metacarpal'] && vis.jointDots['middle-finger-metacarpal'].visible) {
+              const wp = vis.jointDots['wrist'].position;
+              const mp = vis.jointDots['middle-finger-metacarpal'].position;
+              vis.palmMesh.visible = true;
+              vis.palmMesh.position.lerpVectors(wp, mp, 0.52);
+              vis.palmMesh.lookAt(mp);
+            } else if (vis.palmMesh) {
+              vis.palmMesh.visible = false;
+            }
+            if (vis.bonePairs) {
+              const upVec = new THREE.Vector3(0, 1, 0);
+              const dirVec = new THREE.Vector3();
+              for (const bp of vis.bonePairs) {
+                const ja = vis.jointDots[bp.a];
+                const jb = vis.jointDots[bp.b];
+                if (ja && jb && ja.visible && jb.visible) {
+                  const dLen = ja.position.distanceTo(jb.position);
+                  if (dLen > 0.002) {
+                    bp.mesh.visible = true;
+                    bp.mesh.position.lerpVectors(ja.position, jb.position, 0.5);
+                    bp.mesh.scale.set(1, dLen, 1);
+                    dirVec.subVectors(jb.position, ja.position).normalize();
+                    bp.mesh.quaternion.setFromUnitVectors(upVec, dirVec);
+                  } else { bp.mesh.visible = false; }
+                } else { bp.mesh.visible = false; }
+              }
+            }
 
             if (thumbTip && indexTip) {
               const dist = Math.hypot(thumbTip.x - indexTip.x, thumbTip.y - indexTip.y, thumbTip.z - indexTip.z);
@@ -1140,7 +1267,11 @@
               } else if (!pinching && handPinchState[idx]) {
                 handPinchState[idx] = false;
                 handleVRPointerUp(idx);
-              } else if (pinching && grabbedEntity && grabbedEntity.source === 'vr' + idx) {
+              } else if (pinching && vrBoxSelectState && vrBoxSelectState.idx === idx) {
+                vrBoxSelectState.endX = localPt.x;
+                vrBoxSelectState.endZ = localPt.z;
+                updateVRBoxVisual(vrBoxSelectState.startX, vrBoxSelectState.startZ, localPt.x, localPt.z);
+              } else if (pinching && grabbedEntity && (grabbedEntity.source === 'vr' + idx || grabbedEntity.source === 'vr_' + (idx === 0 ? 'left' : 'right'))) {
                 moveGrabbedEntity(localPt.x, localPt.z);
               }
             }
@@ -1161,15 +1292,27 @@
           );
         }
 
-        // Controller laser updates for grabbed entity & build ghost
+        // Controller laser updates for grabbed entity, VR 3D box select & build ghost
         for (let i = 0; i < 2; i++) {
-          if (grabbedEntity && grabbedEntity.source === 'vr' + i && !handPinchState[i]) {
-            const hit = getHitFromRaySource(controllers[i]);
+          const ctrl = controllers[i];
+          if (!ctrl) continue;
+          const cHand = (ctrl.userData && ctrl.userData.handedness) || (i === 0 ? 'left' : 'right');
+          if (grabbedEntity && (grabbedEntity.source === 'vr_' + cHand || grabbedEntity.source === 'vr' + i) && !handPinchState[i]) {
+            const hit = getHitFromRaySource(ctrl);
             if (hit && hit.type === 'ground') moveGrabbedEntity(hit.x, hit.z);
           }
+          if (vrBoxSelectState && vrBoxSelectState.handed === cHand && !handPinchState[i]) {
+            const hit = getHitFromRaySource(ctrl);
+            if (hit && hit.type === 'ground') {
+              vrBoxSelectState.endX = hit.x;
+              vrBoxSelectState.endZ = hit.z;
+              updateVRBoxVisual(vrBoxSelectState.startX, vrBoxSelectState.startZ, hit.x, hit.z);
+            }
+          }
         }
-        if (buildMode && controllers[1]) {
-          const hit = getHitFromRaySource(controllers[1]);
+        const rightCtrl = controllers.find(c => c.userData && c.userData.handedness === 'right') || controllers[1];
+        if (buildMode && rightCtrl) {
+          const hit = getHitFromRaySource(rightCtrl);
           if (hit && hit.type === 'ground') updateGhostPreview(hit.x, hit.z);
         }
       } catch (err) {
@@ -1212,12 +1355,15 @@
 
         // Quest 3 bare-hand pinch ALWAYS fires standard WebXR selectstart/selectend!
         session.addEventListener('selectstart', (ev) => {
-          const idx = (ev.inputSource && ev.inputSource.handedness === 'left') ? 0 : 1;
-          handleVRPointerDown(idx, controllers[idx]);
+          const handed = (ev.inputSource && ev.inputSource.handedness) || 'right';
+          const idx = handed === 'left' ? 0 : 1;
+          const matchCtrl = controllers.find(c => c.userData && c.userData.handedness === handed) || controllers[idx] || camera;
+          handleVRPointerDown(idx, matchCtrl, null, handed);
         });
         session.addEventListener('selectend', (ev) => {
-          const idx = (ev.inputSource && ev.inputSource.handedness === 'left') ? 0 : 1;
-          handleVRPointerUp(idx);
+          const handed = (ev.inputSource && ev.inputSource.handedness) || 'right';
+          const idx = handed === 'left' ? 0 : 1;
+          handleVRPointerUp(idx, handed);
         });
 
         renderer.xr.setReferenceSpaceType('local');
@@ -1248,6 +1394,44 @@
     }
 
     // --- Hand Grab & Move Mechanics (Buildings & Units!) ---
+    // --- Giant Glowing "God Hand" hovering from above when gripping units or buildings! ---
+    const godHandGroup = new THREE.Group();
+    godHandGroup.visible = false;
+    (function buildGodHand() {
+      const skinMat = new THREE.MeshStandardMaterial({
+        color: 0x38bdf8, emissive: 0x0284c7, emissiveIntensity: 0.65,
+        transparent: true, opacity: 0.72, roughness: 0.25, metalness: 0.45
+      });
+      const tipMat = new THREE.MeshBasicMaterial({ color: 0xe0f2fe, transparent: true, opacity: 0.92 });
+      const wrist = new THREE.Mesh(new THREE.CylinderGeometry(0.68, 0.85, 2.2, 10), skinMat);
+      wrist.position.set(0, 3.6, 0);
+      const palm = new THREE.Mesh(new THREE.BoxGeometry(1.75, 0.52, 1.55), skinMat);
+      palm.position.set(0, 2.35, 0);
+      godHandGroup.add(wrist, palm);
+      // 4 curling fingers + opposing thumb gripping down around whatever is picked up!
+      [-0.64, -0.22, 0.22, 0.64].forEach((fx, fi) => {
+        const finger = new THREE.Group();
+        finger.position.set(fx, 2.22, 0.62);
+        const seg1 = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.19, 1.05, 8), skinMat);
+        seg1.position.set(0, -0.45, 0.14); seg1.rotation.x = 0.35;
+        const seg2 = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.15, 0.82, 8), skinMat);
+        seg2.position.set(0, -1.05, 0.02); seg2.rotation.x = -0.35;
+        const tip = new THREE.Mesh(new THREE.SphereGeometry(0.13, 8, 8), tipMat);
+        tip.position.set(0, -1.42, -0.14);
+        finger.add(seg1, seg2, tip);
+        godHandGroup.add(finger);
+      });
+      const thumb = new THREE.Group();
+      thumb.position.set(-0.92, 2.15, -0.18);
+      const t1 = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.21, 0.95, 8), skinMat);
+      t1.position.set(0.18, -0.42, 0.08); t1.rotation.z = 0.42;
+      const tTip = new THREE.Mesh(new THREE.SphereGeometry(0.15, 8, 8), tipMat);
+      tTip.position.set(0.42, -0.82, 0.18);
+      thumb.add(t1, tTip);
+      godHandGroup.add(thumb);
+      worldRoot.add(godHandGroup);
+    })();
+
     function tryGrabAt(x, z, sourceTag) {
       // Friendly buildings first — pick CLOSEST building to pointer/hand so big gates are never shadowed by nearby walls!
       let bestB = null, bestDist = Infinity;
@@ -1269,6 +1453,8 @@
         grabBeam.visible = true;
         grabBeam.position.set(b.x, 1.4, b.z);
         grabBeam.scale.set(b.size * 0.4, 1.0, b.size * 0.4);
+        godHandGroup.visible = true; godHandGroup.position.set(b.x, 1.4, b.z); godHandGroup.scale.setScalar(Math.max(0.85, b.size * 0.46));
+        triggerVRHaptic(sourceTag.includes('left') ? 'left' : 'right', 0.7, 70);
         playSfx('pickup');
         showToast(`מרים ${BUILDINGS[b.type].name} — שחרר במקום החדש!`);
         return true;
@@ -1284,6 +1470,8 @@
           grabBeam.visible = true;
           grabBeam.position.set(u.x, 1.2, u.z);
           grabBeam.scale.set(0.6, 0.9, 0.6);
+          godHandGroup.visible = true; godHandGroup.position.set(u.x, 1.15, u.z); godHandGroup.scale.setScalar(isInfantry(u.type) ? 0.58 : 0.86);
+          triggerVRHaptic(sourceTag.includes('left') ? 'left' : 'right', 0.6, 55);
           playSfx('pickup');
           showToast(`מרים ${UNITS[u.type].name} — שחרר איפה שתרצה!`);
           return true;
@@ -1299,6 +1487,7 @@
       grabbedEntity.ent.mesh.position.set(cx, 2.3, cz);
       dropRing.position.set(cx, 0.1, cz);
       grabBeam.position.set(cx, 1.3, cz);
+      if (godHandGroup.visible) { godHandGroup.position.set(cx, grabbedEntity.isBuilding ? 1.5 : 1.25, cz); }
       if (grabbedEntity.isBuilding) {
         const ok = canPlaceBuilding(cx, cz, grabbedEntity.ent.type, grabbedEntity.ent.id);
         dropRing.material.color.setHex(ok ? 0x22c55e : 0xef4444);
@@ -1344,6 +1533,7 @@
       }
 
       grabBeam.visible = false;
+      godHandGroup.visible = false;
       if (isBuilding && selectedBuilding && selectedBuilding.id === ent.id) {
         dropRing.visible = true;
         dropRing.position.set(ent.x, 0.12, ent.z);
@@ -2965,22 +3155,51 @@
     }
 
     function spawnBeam(x1, y1, z1, x2, y2, z2, color) {
-      // Jagged branching lightning bolt (6 randomized segments!)
-      const pts = [];
-      const segs = 6;
-      for (let i = 0; i <= segs; i++) {
-        const t = i / segs;
-        const j = (i === 0 || i === segs) ? 0 : 0.65;
-        pts.push(new THREE.Vector3(
-          x1 + (x2 - x1) * t + (Math.random() - 0.5) * j,
-          y1 + (y2 - y1) * t + (Math.random() - 0.5) * j * 0.5,
-          z1 + (z2 - z1) * t + (Math.random() - 0.5) * j
-        ));
+      const boltGroup = new THREE.Group();
+      const upVec = new THREE.Vector3(0, 1, 0);
+      const segGeo = new THREE.CylinderGeometry(1, 1, 1, 5);
+      const isElectric = (color === 0x38bdf8 || color === 0x7dd3fc);
+
+      const addBolt = (thickness, boltColor, jitter, segs) => {
+        const pts = [];
+        for (let i = 0; i <= segs; i++) {
+          const t = i / segs;
+          const j = (i === 0 || i === segs) ? 0 : jitter;
+          pts.push(new THREE.Vector3(
+            x1 + (x2 - x1) * t + (Math.random() - 0.5) * j,
+            y1 + (y2 - y1) * t + (Math.random() - 0.5) * j * 0.6,
+            z1 + (z2 - z1) * t + (Math.random() - 0.5) * j
+          ));
+        }
+        const mat = new THREE.MeshBasicMaterial({ color: boltColor, transparent: true, opacity: 0.96 });
+        for (let i = 0; i < pts.length - 1; i++) {
+          const a = pts[i], b = pts[i + 1];
+          const len = a.distanceTo(b);
+          if (len < 0.01) continue;
+          const m = new THREE.Mesh(segGeo, mat);
+          m.position.lerpVectors(a, b, 0.5);
+          m.scale.set(thickness, len, thickness);
+          const dir = new THREE.Vector3().subVectors(b, a).normalize();
+          m.quaternion.setFromUnitVectors(upVec, dir);
+          boltGroup.add(m);
+        }
+      };
+
+      addBolt(isElectric ? 0.07 : 0.055, 0xffffff, 0.85, 7);
+      addBolt(isElectric ? 0.12 : 0.08, color, 1.15, 6);
+      if (isElectric) {
+        addBolt(0.045, 0x7dd3fc, 1.65, 5);
+        addBolt(0.04, 0x38bdf8, 1.95, 5);
       }
-      const geo = new THREE.BufferGeometry().setFromPoints(pts);
-      const line = new THREE.Line(geo, new THREE.LineBasicMaterial({ color, transparent: true, opacity: 1 }));
-      fxGroup.add(line);
-      particles.push({ mesh: line, vx: 0, vy: 0, vz: 0, life: 0.19, maxLife: 0.19, isBeam: true });
+
+      const flashMat = new THREE.MeshBasicMaterial({ color: isElectric ? 0xe0f2fe : color, transparent: true, opacity: 0.95 });
+      const fStart = new THREE.Mesh(new THREE.SphereGeometry(0.38, 8, 8), flashMat); fStart.position.set(x1, y1, z1);
+      const fEnd = new THREE.Mesh(new THREE.SphereGeometry(0.56, 8, 8), flashMat); fEnd.position.set(x2, y2, z2);
+      boltGroup.add(fStart, fEnd);
+
+      fxGroup.add(boltGroup);
+      particles.push({ mesh: boltGroup, vx: 0, vy: 0, vz: 0, life: 0.25, maxLife: 0.25, isBeam: true });
+      if (isElectric) spawnParticle(x2, y2, z2, 0x7dd3fc, 6, 1.45);
     }
 
     function spawnProjectile(fromX, fromZ, target, dmg, team, color, weaponKind = 'rifle') {
@@ -4391,7 +4610,11 @@
         }
         if (b.type === 'radar') { if (b.mesh.userData.radar) b.mesh.userData.radar.rotation.y += dt * 1.4; return; }
         if (b.type === 'repair' || b.type === 'clinic') { units.forEach(u => { if (u.team === b.team && Math.hypot(u.x - b.x, u.z - b.z) < 6.5 && u.hp < u.hpMax) { u.hp = Math.min(u.hpMax, u.hp + dt * 14); } }); return; }
-        if (b.type !== 'turret' && b.type !== 'tesla' && b.type !== 'bunker' && b.type !== 'aa') return;
+        if (b.type === 'tesla' && Math.random() < 0.16) {
+          const a = Math.random() * Math.PI * 2;
+          spawnBeam(b.x, 2.35, b.z, b.x + Math.cos(a) * 1.25, 1.1 + Math.random() * 1.5, b.z + Math.sin(a) * 1.25, 0x38bdf8);
+        }
+        if (b.type !== 'turret' && b.type !== 'tesla' && b.type !== 'bunker' && b.type !== 'aa' && b.type !== 'watchtower') return;
         if (b.team === 'player' && !pPowerOk) return;
         if (grabbedEntity && grabbedEntity.ent.id === b.id) return;
         const def = BUILDINGS[b.type]; b.cd -= dt;
