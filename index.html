@@ -811,6 +811,7 @@
           { label: '↻ סובב בית', sub: '45°', color: 'rgba(15,118,110,0.94)', action: () => rotateBuildingStep(Math.PI / 4) },
           { label: '🗑 מחק מבנה', sub: 'החזר 80%', color: 'rgba(127,29,29,0.94)', action: () => deleteSelectedBuilding() },
           { label: '📤 פנה בונקר', sub: 'הוצא חיילים', color: 'rgba(51,65,85,0.94)', action: () => { if (selectedBunker) evacuateSingleBunker(selectedBunker); else evacuateAllBunkers(); } },
+          { label: !handModeEnabled ? '🎮 שלטים בלבד' : (lastDetectedHandsCount > 0 ? `🖐 ידיים: ${lastDetectedHandsCount}/2` : '🖐 זיהוי ידיים'), sub: handModeEnabled ? 'לחץ להחלפה' : 'הפעל ידיים', color: (handModeEnabled && lastDetectedHandsCount > 0) ? 'rgba(22,101,52,0.96)' : (handModeEnabled ? 'rgba(15,118,110,0.94)' : 'rgba(51,65,85,0.94)'), action: () => { handModeEnabled = !handModeEnabled; buildVRCommandTable(); showToast(handModeEnabled ? 'מצב ידיים פעיל — הנח שלטים והרם ידיים מול הקווסט!' : 'מצב שלטים בלבד פעיל'); } },
           { label: vrBoxSelectMode ? '✓ מצב ריבוע פעיל' : '⬚ בחירת ריבוע', sub: 'בחר קבוצה', color: vrBoxSelectMode ? 'rgba(22,101,52,0.96)' : 'rgba(30,64,175,0.94)', action: () => { vrBoxSelectMode = !vrBoxSelectMode; buildVRCommandTable(); showToast(vrBoxSelectMode ? 'גרור ריבוע עם יד ימין לבחירת קבוצה!' : 'בחירת ריבוע בוטלה'); } },
           { label: '✖ בטל בנייה', sub: 'יד חופשית', color: 'rgba(71,85,105,0.94)', action: () => { buildMode = null; ghostMesh.visible = false; showToast('יד חופשית — תפוס והזז בתים!'); } }
         ];
@@ -885,111 +886,141 @@
       drawVRStatusBanner();
     }
 
-    // --- WebXR Controllers + Bare Hand Tracking (Quest 3!) ---
+    // --- WebXR Controllers + True Quest 3 Bare-Hand Tracking ---
     const controllers = [];
+    const controllerTips = [];
+    const controllerLines = [];
     const vrHands = [];
     const handVisuals = [];
     const handPinchState = [false, false];
+    const handDetected = [false, false];
+    let handModeEnabled = true;
+    let lastDetectedHandsCount = 0;
     let vrActive = false;
 
     function createHandVisual(colorHex) {
+      // Sleek pinch-spark orb ONLY shown when actively pinching (NO ugly white halo circles!)
       const g = new THREE.Group();
-      // Stylized glowing palm/cursor orb so you feel like a god-commander hand!
       const orb = new THREE.Mesh(
-        new THREE.SphereGeometry(0.032, 12, 12),
-        new THREE.MeshBasicMaterial({ color: colorHex, transparent: true, opacity: 0.9 })
+        new THREE.SphereGeometry(0.022, 12, 12),
+        new THREE.MeshBasicMaterial({ color: 0x4ade80, transparent: true, opacity: 0.92 })
       );
       g.add(orb);
-      const halo = new THREE.Mesh(
-        new THREE.RingGeometry(0.04, 0.055, 20),
-        new THREE.MeshBasicMaterial({ color: 0xffffff, side: THREE.DoubleSide, transparent: true, opacity: 0.6 })
-      );
-      halo.rotation.x = -Math.PI / 2;
-      g.add(halo);
       g.userData.orb = orb;
       g.visible = false;
       return g;
     }
 
     function setupVR() {
+      const trackedJoints = [
+        'wrist',
+        'thumb-metacarpal', 'thumb-phalanx-proximal', 'thumb-phalanx-distal', 'thumb-tip',
+        'index-finger-metacarpal', 'index-finger-phalanx-proximal', 'index-finger-phalanx-intermediate', 'index-finger-phalanx-distal', 'index-finger-tip',
+        'middle-finger-metacarpal', 'middle-finger-phalanx-proximal', 'middle-finger-phalanx-intermediate', 'middle-finger-phalanx-distal', 'middle-finger-tip',
+        'ring-finger-metacarpal', 'ring-finger-phalanx-proximal', 'ring-finger-phalanx-intermediate', 'ring-finger-phalanx-distal', 'ring-finger-tip',
+        'pinky-finger-metacarpal', 'pinky-finger-phalanx-proximal', 'pinky-finger-phalanx-intermediate', 'pinky-finger-phalanx-distal', 'pinky-finger-tip'
+      ];
+      const fingerChains = [
+        ['wrist', 'thumb-metacarpal', 'thumb-phalanx-proximal', 'thumb-phalanx-distal', 'thumb-tip'],
+        ['wrist', 'index-finger-metacarpal', 'index-finger-phalanx-proximal', 'index-finger-phalanx-intermediate', 'index-finger-phalanx-distal', 'index-finger-tip'],
+        ['wrist', 'middle-finger-metacarpal', 'middle-finger-phalanx-proximal', 'middle-finger-phalanx-intermediate', 'middle-finger-phalanx-distal', 'middle-finger-tip'],
+        ['wrist', 'ring-finger-metacarpal', 'ring-finger-phalanx-proximal', 'ring-finger-phalanx-intermediate', 'ring-finger-phalanx-distal', 'ring-finger-tip'],
+        ['wrist', 'pinky-finger-metacarpal', 'pinky-finger-phalanx-proximal', 'pinky-finger-phalanx-intermediate', 'pinky-finger-phalanx-distal', 'pinky-finger-tip']
+      ];
+      const boneGeo = new THREE.CylinderGeometry(0.0072, 0.0085, 1, 7);
+
       for (let i = 0; i < 2; i++) {
-        // Controller + Laser ray
+        // Index 0 = left (purple), Index 1 = right (cyan)
+        const handColor = i === 1 ? 0x38bdf8 : 0xc084fc;
+        const emissiveColor = i === 1 ? 0x0284c7 : 0x7e22ce;
+
+        // Controller + thin aiming ray (tip hidden automatically when bare hands are detected!)
         const ctrl = renderer.xr.getController(i);
         const lineGeo = new THREE.BufferGeometry().setFromPoints([
           new THREE.Vector3(0, 0, 0),
-          new THREE.Vector3(0, 0, -6)
+          new THREE.Vector3(0, 0, -5.5)
         ]);
-        const lineMat = new THREE.LineBasicMaterial({ color: i === 1 ? 0x38bdf8 : 0xc084fc, transparent: true, opacity: 0.85 });
+        const lineMat = new THREE.LineBasicMaterial({ color: handColor, transparent: true, opacity: 0.72 });
         const line = new THREE.Line(lineGeo, lineMat);
         ctrl.add(line);
 
         const tip = new THREE.Mesh(
-          new THREE.SphereGeometry(0.025, 10, 10),
-          new THREE.MeshBasicMaterial({ color: i === 1 ? 0x7dd3fc : 0xd8b4fe })
+          new THREE.SphereGeometry(0.014, 10, 10),
+          new THREE.MeshBasicMaterial({ color: handColor, transparent: true, opacity: 0.85 })
         );
         tip.position.set(0, 0, -0.02);
         ctrl.add(tip);
 
-        // Handled cleanly via debounced XRSession selectstart/selectend (prevents double-click bug!)
         ctrl.addEventListener('squeezestart', () => {
           if (buildMode) { setBuildMode(null); showToast('מצב בנייה בוטל'); }
           else { selectAllCombatUnits(); }
         });
-
         ctrl.addEventListener('connected', (ev) => {
-          if (ev.data && ev.data.handedness) ctrl.userData.handedness = ev.data.handedness;
+          if (ev.data && ev.data.handedness) {
+            ctrl.userData.handedness = ev.data.handedness;
+            const col = ev.data.handedness === 'right' ? 0x38bdf8 : 0xc084fc;
+            lineMat.color.setHex(col);
+            tip.material.color.setHex(col);
+          }
+        });
+        ctrl.addEventListener('disconnected', () => {
+          ctrl.userData.handedness = null;
         });
         cameraRig.add(ctrl);
         controllers.push(ctrl);
+        controllerTips.push(tip);
+        controllerLines.push(line);
 
-        // WebXR Hand Tracking (bare hands!)
-        const hand = renderer.xr.getHand(i);
+        // Standalone 3D Articulated Hand Skeleton (attached directly to cameraRig — fixes Three.js r128 getHand hiding!)
+        const handRoot = new THREE.Group();
+        handRoot.visible = false;
+        const jointMat = new THREE.MeshStandardMaterial({
+          color: handColor, emissive: emissiveColor, emissiveIntensity: 0.7,
+          roughness: 0.25, metalness: 0.45, transparent: true, opacity: 0.92
+        });
+        const tipGlowMat = new THREE.MeshBasicMaterial({ color: 0xe0f2fe });
+        const boneMat = new THREE.MeshStandardMaterial({
+          color: handColor, emissive: emissiveColor, emissiveIntensity: 0.45,
+          roughness: 0.3, metalness: 0.35, transparent: true, opacity: 0.86
+        });
+
         const jointDots = {};
-        const dotGeo = new THREE.SphereGeometry(0.011, 8, 8);
-        const dotMat = new THREE.MeshBasicMaterial({ color: i === 1 ? 0x38bdf8 : 0xc084fc });
-        const trackedJoints = [
-          'wrist',
-          'thumb-metacarpal', 'thumb-phalanx-proximal', 'thumb-phalanx-distal', 'thumb-tip',
-          'index-finger-metacarpal', 'index-finger-phalanx-proximal', 'index-finger-phalanx-intermediate', 'index-finger-phalanx-distal', 'index-finger-tip',
-          'middle-finger-metacarpal', 'middle-finger-phalanx-proximal', 'middle-finger-phalanx-intermediate', 'middle-finger-phalanx-distal', 'middle-finger-tip',
-          'ring-finger-metacarpal', 'ring-finger-phalanx-proximal', 'ring-finger-phalanx-intermediate', 'ring-finger-phalanx-distal', 'ring-finger-tip',
-          'pinky-finger-metacarpal', 'pinky-finger-phalanx-proximal', 'pinky-finger-phalanx-intermediate', 'pinky-finger-phalanx-distal', 'pinky-finger-tip'
-        ];
-        const handColor = i === 1 ? 0x38bdf8 : 0xc084fc;
-        const jointMat = new THREE.MeshStandardMaterial({ color: handColor, emissive: i === 1 ? 0x0284c7 : 0x7e22ce, emissiveIntensity: 0.85, roughness: 0.22, metalness: 0.55, transparent: true, opacity: 0.92 });
-        const boneMat = new THREE.MeshBasicMaterial({ color: handColor, transparent: true, opacity: 0.82 });
         trackedJoints.forEach(name => {
-          const rad = name === 'wrist' ? 0.026 : (name.endsWith('tip') ? 0.014 : 0.0105);
-          const m = new THREE.Mesh(new THREE.SphereGeometry(rad, 8, 8), jointMat);
+          const isTip = name.endsWith('-tip');
+          const rad = name === 'wrist' ? 0.024 : (isTip ? 0.0115 : 0.0095);
+          const m = new THREE.Mesh(new THREE.SphereGeometry(rad, 8, 8), isTip ? tipGlowMat : jointMat);
           m.visible = false;
-          hand.add(m);
+          handRoot.add(m);
           jointDots[name] = m;
         });
-        const palmMesh = new THREE.Mesh(new THREE.BoxGeometry(0.074, 0.024, 0.086), jointMat);
+
+        const palmMesh = new THREE.Mesh(new THREE.BoxGeometry(0.072, 0.020, 0.082), jointMat);
         palmMesh.visible = false;
-        hand.add(palmMesh);
-        const fingerChains = [
-          ['wrist', 'thumb-metacarpal', 'thumb-phalanx-proximal', 'thumb-phalanx-distal', 'thumb-tip'],
-          ['wrist', 'index-finger-metacarpal', 'index-finger-phalanx-proximal', 'index-finger-phalanx-intermediate', 'index-finger-phalanx-distal', 'index-finger-tip'],
-          ['wrist', 'middle-finger-metacarpal', 'middle-finger-phalanx-proximal', 'middle-finger-phalanx-intermediate', 'middle-finger-phalanx-distal', 'middle-finger-tip'],
-          ['wrist', 'ring-finger-metacarpal', 'ring-finger-phalanx-proximal', 'ring-finger-phalanx-intermediate', 'ring-finger-phalanx-distal', 'ring-finger-tip'],
-          ['wrist', 'pinky-finger-metacarpal', 'pinky-finger-phalanx-proximal', 'pinky-finger-phalanx-intermediate', 'pinky-finger-phalanx-distal', 'pinky-finger-tip']
-        ];
+        handRoot.add(palmMesh);
+
+        const wristCuff = new THREE.Mesh(new THREE.CylinderGeometry(0.032, 0.036, 0.028, 12), jointMat);
+        wristCuff.visible = false;
+        handRoot.add(wristCuff);
+
         const bonePairs = [];
-        const boneGeo = new THREE.CylinderGeometry(0.0068, 0.0078, 1, 6);
         fingerChains.forEach(chain => {
           for (let ci = 0; ci < chain.length - 1; ci++) {
             const bm = new THREE.Mesh(boneGeo, boneMat);
             bm.visible = false;
-            hand.add(bm);
+            handRoot.add(bm);
             bonePairs.push({ a: chain[ci], b: chain[ci + 1], mesh: bm });
           }
         });
+
         const pinchCursor = createHandVisual(handColor);
-        scene.add(pinchCursor);
-        handVisuals.push({ hand, jointDots, palmMesh, bonePairs, pinchCursor });
-        cameraRig.add(hand);
-        vrHands.push(hand);
+        cameraRig.add(pinchCursor);
+        cameraRig.add(handRoot);
+
+        // Also keep xr.getHand reference for compatibility
+        const hand = renderer.xr.getHand ? renderer.xr.getHand(i) : null;
+        if (hand) { cameraRig.add(hand); vrHands.push(hand); }
+
+        handVisuals.push({ hand, handRoot, jointDots, palmMesh, wristCuff, bonePairs, pinchCursor, jointMat, boneMat });
       }
     }
     setupVR();
@@ -1163,7 +1194,14 @@
       }
     }
 
-    function updateVRHandsAndMovement(dt) {
+    const _vrUpVec = new THREE.Vector3(0, 1, 0);
+    const _vrDirVec = new THREE.Vector3();
+    const _vrPalmRight = new THREE.Vector3();
+    const _vrPalmFwd = new THREE.Vector3();
+    const _vrPalmUp = new THREE.Vector3();
+    const _vrPalmMat = new THREE.Matrix4();
+
+    function updateVRHandsAndMovement(dt, xrFrame = null) {
       try {
         const session = renderer.xr.getSession();
         if (!session) return;
@@ -1193,89 +1231,163 @@
           }
         }
 
-        // Bare-hand tracking pinch detection (safely guarded against Quest API differences!)
-        const frame = renderer.xr.getFrame ? renderer.xr.getFrame() : null;
+        // Reset hand detection flags each frame
+        handDetected[0] = false;
+        handDetected[1] = false;
+        handVisuals.forEach(v => {
+          v.handRoot.visible = false;
+          v.pinchCursor.visible = false;
+        });
+
+        // True Quest 3 Bare-Hand Tracking using live xrFrame (works on Three.js r128 AND newer!)
+        const frame = xrFrame || (renderer.xr.getFrame ? renderer.xr.getFrame() : null);
         const refSpace = renderer.xr.getReferenceSpace ? renderer.xr.getReferenceSpace() : null;
-        if (frame && refSpace && typeof frame.getJointPose === 'function') {
-          let handIdx = 0;
+        if (handModeEnabled && frame && refSpace && typeof frame.getJointPose === 'function') {
           for (const src of session.inputSources) {
             if (!src || !src.hand || typeof src.hand.get !== 'function') continue;
-            const idx = Math.min(1, handIdx++);
+            const handed = src.handedness === 'left' ? 'left' : 'right';
+            const idx = handed === 'left' ? 0 : 1;
             const vis = handVisuals[idx];
-            let thumbTip = null, indexTip = null;
+            if (!vis) continue;
 
+            let anyJoint = false;
+            let thumbTip = null, indexTip = null;
             for (const [jName, mesh] of Object.entries(vis.jointDots)) {
               const jSpace = src.hand.get(jName);
-              if (!jSpace) continue;
+              if (!jSpace) { mesh.visible = false; continue; }
               const pose = frame.getJointPose(jSpace, refSpace);
-              if (!pose || !pose.transform || !pose.transform.position) continue;
-              mesh.position.set(pose.transform.position.x, pose.transform.position.y, pose.transform.position.z);
+              if (!pose || !pose.transform || !pose.transform.position) { mesh.visible = false; continue; }
+              const p = pose.transform.position;
+              mesh.position.set(p.x, p.y, p.z);
               mesh.visible = true;
-              if (jName === 'thumb-tip') thumbTip = pose.transform.position;
-              if (jName === 'index-finger-tip') indexTip = pose.transform.position;
-            }
-            if (vis.palmMesh && vis.jointDots['wrist'] && vis.jointDots['wrist'].visible && vis.jointDots['middle-finger-metacarpal'] && vis.jointDots['middle-finger-metacarpal'].visible) {
-              const wp = vis.jointDots['wrist'].position;
-              const mp = vis.jointDots['middle-finger-metacarpal'].position;
-              vis.palmMesh.visible = true;
-              vis.palmMesh.position.lerpVectors(wp, mp, 0.52);
-              vis.palmMesh.lookAt(mp);
-            } else if (vis.palmMesh) {
-              vis.palmMesh.visible = false;
-            }
-            if (vis.bonePairs) {
-              const upVec = new THREE.Vector3(0, 1, 0);
-              const dirVec = new THREE.Vector3();
-              for (const bp of vis.bonePairs) {
-                const ja = vis.jointDots[bp.a];
-                const jb = vis.jointDots[bp.b];
-                if (ja && jb && ja.visible && jb.visible) {
-                  const dLen = ja.position.distanceTo(jb.position);
-                  if (dLen > 0.002) {
-                    bp.mesh.visible = true;
-                    bp.mesh.position.lerpVectors(ja.position, jb.position, 0.5);
-                    bp.mesh.scale.set(1, dLen, 1);
-                    dirVec.subVectors(jb.position, ja.position).normalize();
-                    bp.mesh.quaternion.setFromUnitVectors(upVec, dirVec);
-                  } else { bp.mesh.visible = false; }
-                } else { bp.mesh.visible = false; }
-              }
+              anyJoint = true;
+              if (jName === 'thumb-tip') thumbTip = p;
+              if (jName === 'index-finger-tip') indexTip = p;
             }
 
+            if (!anyJoint) continue;
+            handDetected[idx] = true;
+            vis.handRoot.visible = true;
+
+            // Hide the white/round controller sphere for this hand so only your sculpted 3D hand shows!
+            const matchCtrl = controllers.find(c => c.userData && c.userData.handedness === handed) || controllers[idx];
+            const ctrlArrIdx = matchCtrl ? controllers.indexOf(matchCtrl) : -1;
+            if (ctrlArrIdx >= 0 && controllerTips[ctrlArrIdx]) controllerTips[ctrlArrIdx].visible = false;
+
+            // Orient sculpted palm plate & wrist cuff naturally
+            const wristDot = vis.jointDots['wrist'];
+            const idxMeta = vis.jointDots['index-finger-metacarpal'];
+            const midMeta = vis.jointDots['middle-finger-metacarpal'];
+            const pnkMeta = vis.jointDots['pinky-finger-metacarpal'];
+            if (wristDot && wristDot.visible && midMeta && midMeta.visible) {
+              vis.palmMesh.visible = true;
+              vis.palmMesh.position.lerpVectors(wristDot.position, midMeta.position, 0.56);
+              if (idxMeta && idxMeta.visible && pnkMeta && pnkMeta.visible) {
+                _vrPalmFwd.subVectors(midMeta.position, wristDot.position).normalize();
+                _vrPalmRight.subVectors(idxMeta.position, pnkMeta.position).normalize();
+                _vrPalmUp.crossVectors(_vrPalmFwd, _vrPalmRight).normalize();
+                if (handed === 'left') _vrPalmUp.negate();
+                _vrPalmRight.crossVectors(_vrPalmUp, _vrPalmFwd).normalize();
+                _vrPalmMat.makeBasis(_vrPalmRight, _vrPalmUp, _vrPalmFwd);
+                vis.palmMesh.quaternion.setFromRotationMatrix(_vrPalmMat);
+              } else {
+                vis.palmMesh.lookAt(midMeta.position);
+              }
+              if (vis.wristCuff) {
+                vis.wristCuff.visible = true;
+                vis.wristCuff.position.copy(wristDot.position);
+                _vrDirVec.subVectors(midMeta.position, wristDot.position).normalize();
+                vis.wristCuff.quaternion.setFromUnitVectors(_vrUpVec, _vrDirVec);
+              }
+            } else {
+              vis.palmMesh.visible = false;
+              if (vis.wristCuff) vis.wristCuff.visible = false;
+            }
+
+            // Connect all 5 articulated fingers with bone cylinders
+            for (const bp of vis.bonePairs) {
+              const ja = vis.jointDots[bp.a];
+              const jb = vis.jointDots[bp.b];
+              if (ja && jb && ja.visible && jb.visible) {
+                const dLen = ja.position.distanceTo(jb.position);
+                if (dLen > 0.002) {
+                  bp.mesh.visible = true;
+                  bp.mesh.position.lerpVectors(ja.position, jb.position, 0.5);
+                  bp.mesh.scale.set(1, dLen, 1);
+                  _vrDirVec.subVectors(jb.position, ja.position).normalize();
+                  bp.mesh.quaternion.setFromUnitVectors(_vrUpVec, _vrDirVec);
+                } else { bp.mesh.visible = false; }
+              } else { bp.mesh.visible = false; }
+            }
+
+            // Pinch detection with hysteresis (0.036m press, 0.052m release)
             if (thumbTip && indexTip) {
               const dist = Math.hypot(thumbTip.x - indexTip.x, thumbTip.y - indexTip.y, thumbTip.z - indexTip.z);
-              const midWorld = new THREE.Vector3(
+              const wasPinching = handPinchState[idx];
+              const pinching = wasPinching ? (dist < 0.052) : (dist < 0.036);
+              const midLocal = new THREE.Vector3(
                 (thumbTip.x + indexTip.x) * 0.5,
                 (thumbTip.y + indexTip.y) * 0.5,
                 (thumbTip.z + indexTip.z) * 0.5
               );
-              vis.pinchCursor.position.copy(midWorld);
-              vis.pinchCursor.visible = true;
-              const localPt = worldToLocalMap(midWorld);
-              const pinching = dist < 0.038;
-              vis.pinchCursor.userData.orb.material.color.setHex(pinching ? 0x4ade80 : (idx === 1 ? 0x38bdf8 : 0xc084fc));
+              const midWorld = cameraRig.localToWorld(midLocal.clone());
+              vis.pinchCursor.position.copy(midLocal);
+              vis.pinchCursor.visible = pinching;
+              vis.jointMat.emissiveIntensity = pinching ? 1.25 : 0.7;
 
-              if (pinching && !handPinchState[idx]) {
+              // Find tabletop hit from direct hand touch OR aiming laser ray
+              let directPt = null;
+              const localOnTable = worldToLocalMap(midWorld);
+              const nearTable = Math.abs(localOnTable.y) < 12;
+              if (pinching && !wasPinching) {
                 handPinchState[idx] = true;
                 let hitBtn = null;
                 for (const b of vrPanelButtons) {
                   const bw = new THREE.Vector3(); b.mesh.getWorldPosition(bw);
-                  if (bw.distanceTo(midWorld) < 0.28) { hitBtn = b; break; }
+                  if (bw.distanceTo(midWorld) < 0.30) { hitBtn = b; break; }
                 }
-                if (hitBtn) { playSfx('build'); hitBtn.action(); }
-                else handleVRPointerDown(idx, controllers[idx], { x: localPt.x, z: localPt.z });
-              } else if (!pinching && handPinchState[idx]) {
+                if (hitBtn) {
+                  playSfx('build');
+                  hitBtn.action();
+                } else if (nearTable) {
+                  handleVRPointerDown(idx, matchCtrl || camera, { x: localOnTable.x, z: localOnTable.z }, handed);
+                } else {
+                  handleVRPointerDown(idx, matchCtrl || camera, null, handed);
+                }
+              } else if (!pinching && wasPinching) {
                 handPinchState[idx] = false;
-                handleVRPointerUp(idx);
-              } else if (pinching && vrBoxSelectState && vrBoxSelectState.idx === idx) {
-                vrBoxSelectState.endX = localPt.x;
-                vrBoxSelectState.endZ = localPt.z;
-                updateVRBoxVisual(vrBoxSelectState.startX, vrBoxSelectState.startZ, localPt.x, localPt.z);
-              } else if (pinching && grabbedEntity && (grabbedEntity.source === 'vr' + idx || grabbedEntity.source === 'vr_' + (idx === 0 ? 'left' : 'right'))) {
-                moveGrabbedEntity(localPt.x, localPt.z);
+                handleVRPointerUp(idx, handed);
+              } else if (pinching) {
+                const rayHit = matchCtrl ? getHitFromRaySource(matchCtrl) : null;
+                directPt = nearTable ? { x: localOnTable.x, z: localOnTable.z } : (rayHit && rayHit.type === 'ground' ? { x: rayHit.x, z: rayHit.z } : null);
+                if (directPt) {
+                  if (vrBoxSelectState && vrBoxSelectState.handed === handed) {
+                    vrBoxSelectState.endX = directPt.x;
+                    vrBoxSelectState.endZ = directPt.z;
+                    updateVRBoxVisual(vrBoxSelectState.startX, vrBoxSelectState.startZ, directPt.x, directPt.z);
+                  } else if (grabbedEntity && (grabbedEntity.source === 'vr_' + handed || grabbedEntity.source === 'vr' + idx)) {
+                    moveGrabbedEntity(directPt.x, directPt.z);
+                  }
+                }
               }
             }
           }
+        }
+
+        // Show controller tips ONLY for controllers that aren't currently replaced by bare hands
+        for (let i = 0; i < controllers.length; i++) {
+          const ctrl = controllers[i];
+          const cHand = (ctrl && ctrl.userData && ctrl.userData.handedness) || (i === 0 ? 'left' : 'right');
+          const hIdx = cHand === 'left' ? 0 : 1;
+          if (controllerTips[i]) controllerTips[i].visible = !handDetected[hIdx];
+          if (controllerLines[i]) controllerLines[i].material.opacity = handDetected[hIdx] ? 0.35 : 0.72;
+        }
+
+        // Refresh VR menu button label live when hands connect/disconnect
+        const detectedCount = (handDetected[0] ? 1 : 0) + (handDetected[1] ? 1 : 0);
+        if (detectedCount !== lastDetectedHandsCount) {
+          lastDetectedHandsCount = detectedCount;
+          if (vrPanelGroup.visible) buildVRCommandTable();
         }
 
         // God-hand world pull/push with left hand!
@@ -1297,11 +1409,12 @@
           const ctrl = controllers[i];
           if (!ctrl) continue;
           const cHand = (ctrl.userData && ctrl.userData.handedness) || (i === 0 ? 'left' : 'right');
-          if (grabbedEntity && (grabbedEntity.source === 'vr_' + cHand || grabbedEntity.source === 'vr' + i) && !handPinchState[i]) {
+          const hIdx = cHand === 'left' ? 0 : 1;
+          if (grabbedEntity && (grabbedEntity.source === 'vr_' + cHand || grabbedEntity.source === 'vr' + i) && !handPinchState[hIdx]) {
             const hit = getHitFromRaySource(ctrl);
             if (hit && hit.type === 'ground') moveGrabbedEntity(hit.x, hit.z);
           }
-          if (vrBoxSelectState && vrBoxSelectState.handed === cHand && !handPinchState[i]) {
+          if (vrBoxSelectState && vrBoxSelectState.handed === cHand && !handPinchState[hIdx]) {
             const hit = getHitFromRaySource(ctrl);
             if (hit && hit.type === 'ground') {
               vrBoxSelectState.endX = hit.x;
@@ -1346,7 +1459,7 @@
           worldRoot.scale.set(1, 1, 1);
           worldRoot.position.set(0, 0, 0);
           vrPanelGroup.visible = false;
-          handVisuals.forEach(v => { v.pinchCursor.visible = false; });
+          handVisuals.forEach(v => { v.pinchCursor.visible = false; if (v.handRoot) v.handRoot.visible = false; }); handDetected[0] = false; handDetected[1] = false; lastDetectedHandsCount = 0;
           cameraRig.position.set(0, 0, 0);
           scene.fog = new THREE.FogExp2(selectedMap.fog, 0.012);
           updateDesktopCamera();
@@ -1376,7 +1489,6 @@
         scene.fog = null;
         renderer.setClearColor(selectedMap.sky, 1);
         scene.background = new THREE.Color(selectedMap.sky);
-      renderer.setClearColor(selectedMap.sky, 1);
 
         // Place epic 96m battlefield right in front of you as a crisp 2.7m x 2.7m tabletop!
         worldRoot.scale.setScalar(0.028);
@@ -4474,7 +4586,7 @@
       }
     }
 
-    function stepSimulation(rawDt) {
+    function stepSimulation(rawDt, xrFrame = null) {
       const dt = Math.min(rawDt, 0.05) * (gameStarted && !paused && !gameOver ? speedMul : 1);
       if (cachedWaterBumpTex) { cachedWaterBumpTex.offset.x += rawDt * 0.035; cachedWaterBumpTex.offset.y += rawDt * 0.018; }
       if (camShake > 0) camShake = Math.max(0, camShake - rawDt * 1.45);
@@ -4495,7 +4607,7 @@
         camTarget.z = Math.max(-HALF - 26, Math.min(HALF + 26, camTarget.z));
         updateDesktopCamera();
       } else {
-        updateVRHandsAndMovement(rawDt);
+        updateVRHandsAndMovement(rawDt, xrFrame);
       }
 
       if (!gameStarted || paused || gameOver) return;
@@ -4798,10 +4910,10 @@
     });
 
     let lastTime = performance.now();
-    renderer.setAnimationLoop((now) => {
+    renderer.setAnimationLoop((now, xrFrame) => {
       const dt = (now - lastTime) / 1000;
       lastTime = now;
-      stepSimulation(dt);
+      stepSimulation(dt, xrFrame);
       try { renderer.render(scene, camera); } catch (e) {}
     });
 
