@@ -1064,6 +1064,18 @@
           const local = worldToLocalMap(hits[0].point);
           return { type: 'ground', x: local.x, z: local.z, point: hits[0].point.clone(), distance: hits[0].distance };
         }
+        // Fallback: intersect mathematical tabletop plane (y=0 in worldRoot) so dragging box-select near edges never drops!
+        const planeNormal = new THREE.Vector3(0, 1, 0).applyQuaternion(worldRoot.getWorldQuaternion(new THREE.Quaternion())).normalize();
+        const planePoint = new THREE.Vector3();
+        worldRoot.getWorldPosition(planePoint);
+        const tablePlane = new THREE.Plane().setFromNormalAndCoplanarPoint(planeNormal, planePoint);
+        const pHit = new THREE.Vector3();
+        if (raycaster.ray.intersectPlane(tablePlane, pHit)) {
+          const local = worldToLocalMap(pHit);
+          if (Math.abs(local.x) <= HALF + 14 && Math.abs(local.z) <= HALF + 14) {
+            return { type: 'ground', x: Math.max(-HALF, Math.min(HALF, local.x)), z: Math.max(-HALF, Math.min(HALF, local.z)), point: pHit, distance: raycaster.ray.origin.distanceTo(pHit) };
+          }
+        }
       }
       return null;
     }
@@ -1076,24 +1088,36 @@
     vrBoxGroup.visible = false;
     const vrBoxFill = new THREE.Mesh(
       new THREE.PlaneGeometry(1, 1),
-      new THREE.MeshBasicMaterial({ color: 0x4ade80, transparent: true, opacity: 0.28, side: THREE.DoubleSide, depthWrite: false })
+      new THREE.MeshBasicMaterial({ color: 0x22c55e, transparent: true, opacity: 0.32, side: THREE.DoubleSide, depthWrite: false })
     );
     vrBoxFill.rotation.x = -Math.PI / 2;
+    const vrBoxWall = new THREE.Mesh(
+      new THREE.BoxGeometry(1, 0.9, 1),
+      new THREE.MeshBasicMaterial({ color: 0x4ade80, transparent: true, opacity: 0.14, side: THREE.DoubleSide, depthWrite: false })
+    );
+    vrBoxWall.position.y = 0.45;
     const vrBoxBorderGeo = new THREE.BufferGeometry().setFromPoints([
-      new THREE.Vector3(-0.5, 0.02, -0.5),
-      new THREE.Vector3(0.5, 0.02, -0.5),
-      new THREE.Vector3(0.5, 0.02, 0.5),
-      new THREE.Vector3(-0.5, 0.02, 0.5)
+      new THREE.Vector3(-0.5, 0.04, -0.5),
+      new THREE.Vector3(0.5, 0.04, -0.5),
+      new THREE.Vector3(0.5, 0.04, 0.5),
+      new THREE.Vector3(-0.5, 0.04, 0.5)
     ]);
-    const vrBoxBorder = new THREE.LineLoop(vrBoxBorderGeo, new THREE.LineBasicMaterial({ color: 0x86efac }));
-    vrBoxGroup.add(vrBoxFill, vrBoxBorder);
+    const vrBoxBorder = new THREE.LineLoop(vrBoxBorderGeo, new THREE.LineBasicMaterial({ color: 0xbbf7d0 }));
+    const vrBoxTopGeo = new THREE.BufferGeometry().setFromPoints([
+      new THREE.Vector3(-0.5, 0.9, -0.5),
+      new THREE.Vector3(0.5, 0.9, -0.5),
+      new THREE.Vector3(0.5, 0.9, 0.5),
+      new THREE.Vector3(-0.5, 0.9, 0.5)
+    ]);
+    const vrBoxTop = new THREE.LineLoop(vrBoxTopGeo, new THREE.LineBasicMaterial({ color: 0x86efac }));
+    vrBoxGroup.add(vrBoxFill, vrBoxWall, vrBoxBorder, vrBoxTop);
     worldRoot.add(vrBoxGroup);
 
     function updateVRBoxVisual(x1, z1, x2, z2) {
       const w = Math.max(0.4, Math.abs(x2 - x1));
       const d = Math.max(0.4, Math.abs(z2 - z1));
       vrBoxGroup.visible = true;
-      vrBoxGroup.position.set((x1 + x2) * 0.5, 0.22, (z1 + z2) * 0.5);
+      vrBoxGroup.position.set((x1 + x2) * 0.5, 0.32, (z1 + z2) * 0.5);
       vrBoxGroup.scale.set(w, 1, d);
     }
 
@@ -1147,39 +1171,52 @@
         return;
       }
 
-      // VR 3D Box-Select drag mode: start glowing green selection rectangle!
+      // VR 3D Box-Select explicit toggle mode: start glowing green selection rectangle immediately!
       if (vrBoxSelectMode && handed === 'right') {
-        vrBoxSelectState = { startX: directLocalPt.x, startZ: directLocalPt.z, endX: directLocalPt.x, endZ: directLocalPt.z, handed, idx };
+        vrBoxSelectState = { startX: directLocalPt.x, startZ: directLocalPt.z, endX: directLocalPt.x, endZ: directLocalPt.z, handed, idx, autoDrag: false };
         updateVRBoxVisual(directLocalPt.x, directLocalPt.z, directLocalPt.x, directLocalPt.z);
         triggerVRHaptic(handed, 0.4, 35);
         return;
       }
 
-      // Try grabbing a friendly building OR unit directly with your hand!
-      const grab = tryGrabAt(directLocalPt.x, directLocalPt.z, srcTag);
-      if (!grab) {
-        // STRICTLY Left hand grab on empty space => pull/move the entire tabletop world! Right hand => command!
-        if (handed === 'left' && sourceObj) {
-          const hw = new THREE.Vector3();
-          sourceObj.getWorldPosition(hw);
-          worldDragState = { idx, handed, startHandWorld: hw, startTablePos: worldRoot.position.clone() };
-        } else {
-          // Right hand tap on empty ground/enemy => command selected units
-          handleWorldAction(directLocalPt.x, directLocalPt.z, false);
-        }
+      // When MOVE mode is ON, try grabbing buildings/units with the God Hand!
+      if (moveMode) {
+        const grab = tryGrabAt(directLocalPt.x, directLocalPt.z, srcTag);
+        if (grab) return;
       }
+
+      // LEFT hand on empty space => pull/move the entire tabletop world!
+      if (handed === 'left' && sourceObj) {
+        const hw = new THREE.Vector3();
+        sourceObj.getWorldPosition(hw);
+        worldDragState = { idx, handed, startHandWorld: hw, startTablePos: worldRoot.position.clone() };
+        return;
+      }
+
+      // RIGHT hand: start a PENDING auto-box-select drag (if user drags > 1.2 units, it draws a green selection box; if user just taps, it selects/moves/attacks immediately!)
+      vrBoxSelectState = { startX: directLocalPt.x, startZ: directLocalPt.z, endX: directLocalPt.x, endZ: directLocalPt.z, handed: 'right', idx, autoDrag: true, moved: false };
     }
 
     function handleVRPointerUp(idx, forcedHandedness = null) {
       const handed = forcedHandedness || (idx === 0 ? 'left' : 'right');
       const srcTag = 'vr_' + handed;
       if (vrBoxSelectState && (vrBoxSelectState.handed === handed || vrBoxSelectState.idx === idx)) {
-        const minX = Math.min(vrBoxSelectState.startX, vrBoxSelectState.endX);
-        const maxX = Math.max(vrBoxSelectState.startX, vrBoxSelectState.endX);
-        const minZ = Math.min(vrBoxSelectState.startZ, vrBoxSelectState.endZ);
-        const maxZ = Math.max(vrBoxSelectState.startZ, vrBoxSelectState.endZ);
+        const st = vrBoxSelectState;
+        const minX = Math.min(st.startX, st.endX);
+        const maxX = Math.max(st.startX, st.endX);
+        const minZ = Math.min(st.startZ, st.endZ);
+        const maxZ = Math.max(st.startZ, st.endZ);
+        const dragDist = Math.hypot(maxX - minX, maxZ - minZ);
         vrBoxGroup.visible = false;
         vrBoxSelectState = null;
+        if (st.autoDrag && dragDist < 0.75) {
+          // Crisp single tap / pinch => run normal RTS select / move / attack / bunker order!
+          handleWorldAction(st.startX, st.startZ, false);
+          if (selectedUnitIds.size > 0) {
+            spawnParticle(st.startX, 0.35, st.startZ, 0x4ade80, 6, 0.7);
+          }
+          return;
+        }
         if (maxX - minX > 0.6 || maxZ - minZ > 0.6) {
           selectedUnitIds.clear();
           selectedBunker = null;
@@ -1348,28 +1385,27 @@
               if (tipCnt >= 3) {
                 const curlRatio = (tipSum / tipCnt) / palmLen;
                 const wasFist = handFistState[idx];
-                const nowFist = wasFist ? (curlRatio < 1.62) : (curlRatio < 1.42);
+                const nowFist = wasFist ? (curlRatio < 1.85) : (curlRatio < 1.65);
                 isHandFist = nowFist;
-                if (nowFist && !wasFist && !grabbedEntity) {
-                  handFistState[idx] = true;
+                if (nowFist && !grabbedEntity) {
+                  if (!wasFist) handFistState[idx] = true;
                   const fRayHit = matchCtrl ? getHitFromRaySource(matchCtrl) : null;
                   if (fRayHit && fRayHit.type === 'ground') {
-                    vrBoxSelectState = { startX: fRayHit.x, startZ: fRayHit.z, endX: fRayHit.x, endZ: fRayHit.z, handed, idx, viaFist: true };
-                    updateVRBoxVisual(fRayHit.x, fRayHit.z, fRayHit.x, fRayHit.z);
-                    playSfx('pickup');
-                    showToast(handed === 'right' ? '⬚ מתח עם יד ימין לסימון קבוצה!' : '⬚ מתח עם יד שמאל לסימון קבוצה!');
+                    if (!vrBoxSelectState || !vrBoxSelectState.viaFist || vrBoxSelectState.handed !== handed) {
+                      vrBoxSelectState = { startX: fRayHit.x, startZ: fRayHit.z, endX: fRayHit.x, endZ: fRayHit.z, handed, idx, viaFist: true };
+                      updateVRBoxVisual(fRayHit.x, fRayHit.z, fRayHit.x, fRayHit.z);
+                      playSfx('pickup');
+                      showToast(handed === 'right' ? '⬚ מתח עם יד ימין לסימון קבוצה!' : '⬚ מתח עם יד שמאל לסימון קבוצה!');
+                    } else {
+                      vrBoxSelectState.endX = fRayHit.x;
+                      vrBoxSelectState.endZ = fRayHit.z;
+                      updateVRBoxVisual(vrBoxSelectState.startX, vrBoxSelectState.startZ, fRayHit.x, fRayHit.z);
+                    }
                   }
                 } else if (!nowFist && wasFist) {
                   handFistState[idx] = false;
                   if (vrBoxSelectState && vrBoxSelectState.viaFist && vrBoxSelectState.handed === handed) {
                     handleVRPointerUp(idx, handed);
-                  }
-                } else if (nowFist && vrBoxSelectState && vrBoxSelectState.viaFist && vrBoxSelectState.handed === handed) {
-                  const fRayHit = matchCtrl ? getHitFromRaySource(matchCtrl) : null;
-                  if (fRayHit && fRayHit.type === 'ground') {
-                    vrBoxSelectState.endX = fRayHit.x;
-                    vrBoxSelectState.endZ = fRayHit.z;
-                    updateVRBoxVisual(vrBoxSelectState.startX, vrBoxSelectState.startZ, fRayHit.x, fRayHit.z);
                   }
                 }
                 vis.jointMat.color.setHex(nowFist ? 0x4ade80 : baseHandCol);
@@ -1423,10 +1459,12 @@
               } else if (pinching) {
                 const directPt = nearTable ? { x: localOnTable.x, z: localOnTable.z } : (rayHit && rayHit.type === 'ground' ? { x: rayHit.x, z: rayHit.z } : null);
                 if (directPt) {
-                  if (vrBoxSelectState && vrBoxSelectState.handed === handed) {
+                  if (vrBoxSelectState && vrBoxSelectState.handed === handed && !vrBoxSelectState.viaFist) {
                     vrBoxSelectState.endX = directPt.x;
                     vrBoxSelectState.endZ = directPt.z;
-                    updateVRBoxVisual(vrBoxSelectState.startX, vrBoxSelectState.startZ, directPt.x, directPt.z);
+                    if (!vrBoxSelectState.autoDrag || Math.hypot(directPt.x - vrBoxSelectState.startX, directPt.z - vrBoxSelectState.startZ) > 0.75) {
+                      updateVRBoxVisual(vrBoxSelectState.startX, vrBoxSelectState.startZ, directPt.x, directPt.z);
+                    }
                   } else if (grabbedEntity && (grabbedEntity.source === 'vr_' + handed || grabbedEntity.source === 'vr' + idx)) {
                     moveGrabbedEntity(directPt.x, directPt.z);
                   }
@@ -1508,12 +1546,14 @@
             const hit = getHitFromRaySource(ctrl);
             if (hit && hit.type === 'ground') moveGrabbedEntity(hit.x, hit.z);
           }
-          if (vrBoxSelectState && vrBoxSelectState.handed === cHand && !handPinchState[hIdx]) {
+          if (vrBoxSelectState && vrBoxSelectState.handed === cHand && !handPinchState[hIdx] && !vrBoxSelectState.viaFist) {
             const hit = getHitFromRaySource(ctrl);
             if (hit && hit.type === 'ground') {
               vrBoxSelectState.endX = hit.x;
               vrBoxSelectState.endZ = hit.z;
-              updateVRBoxVisual(vrBoxSelectState.startX, vrBoxSelectState.startZ, hit.x, hit.z);
+              if (!vrBoxSelectState.autoDrag || Math.hypot(hit.x - vrBoxSelectState.startX, hit.z - vrBoxSelectState.startZ) > 0.75) {
+                updateVRBoxVisual(vrBoxSelectState.startX, vrBoxSelectState.startZ, hit.x, hit.z);
+              }
             }
           }
         }
@@ -1639,8 +1679,9 @@
     })();
 
     function tryGrabAt(x, z, sourceTag) {
-      // Friendly buildings first — pick CLOSEST building to pointer/hand so big gates are never shadowed by nearby walls!
+      // Friendly buildings ONLY when moveMode is active — prevents accidental building grabs while commanding units!
       let bestB = null, bestDist = Infinity;
+      if (moveMode)
       for (const b of buildings) {
         if (b.team !== 'player') continue;
         const d = Math.hypot(b.x - x, b.z - z);
@@ -1733,6 +1774,7 @@
           ent.x = tx; ent.z = tz;
           ent.targetPos = null;
           ent.mesh.position.set(tx, 0, tz);
+          if (ent.team === 'player' && ent.type !== 'harvester') { selectedUnitIds.clear(); selectedUnitIds.add(ent.id); }
           spawnParticle(tx, 0.4, tz, 0x38bdf8, 6, 0.9);
           playSfx('drop');
         }
