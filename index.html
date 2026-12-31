@@ -1333,9 +1333,11 @@
               } else { bp.mesh.visible = false; }
             }
 
-            // Left-hand closed FIST gesture => drag glowing green 3D box-selection rectangle!
-            let isLeftFist = false;
-            if (handed === 'left' && wristDot && wristDot.visible && midMeta && midMeta.visible) {
+            // Closed FIST gesture on EITHER hand (Right or Left!) => stretch glowing green 3D box-selection rectangle!
+            let isHandFist = false;
+            const baseHandCol = handed === 'right' ? 0x38bdf8 : 0xc084fc;
+            const baseHandEmissive = handed === 'right' ? 0x0284c7 : 0x7e22ce;
+            if (wristDot && wristDot.visible && midMeta && midMeta.visible) {
               const palmLen = Math.max(0.04, wristDot.position.distanceTo(midMeta.position));
               const tipNames = ['index-finger-tip', 'middle-finger-tip', 'ring-finger-tip', 'pinky-finger-tip'];
               let tipSum = 0, tipCnt = 0;
@@ -1345,24 +1347,24 @@
               }
               if (tipCnt >= 3) {
                 const curlRatio = (tipSum / tipCnt) / palmLen;
-                const wasFist = handFistState[0];
+                const wasFist = handFistState[idx];
                 const nowFist = wasFist ? (curlRatio < 1.62) : (curlRatio < 1.42);
-                isLeftFist = nowFist;
-                if (nowFist && !wasFist) {
-                  handFistState[0] = true;
+                isHandFist = nowFist;
+                if (nowFist && !wasFist && !grabbedEntity) {
+                  handFistState[idx] = true;
                   const fRayHit = matchCtrl ? getHitFromRaySource(matchCtrl) : null;
                   if (fRayHit && fRayHit.type === 'ground') {
-                    vrBoxSelectState = { startX: fRayHit.x, startZ: fRayHit.z, endX: fRayHit.x, endZ: fRayHit.z, handed: 'left', idx: 0, viaFist: true };
+                    vrBoxSelectState = { startX: fRayHit.x, startZ: fRayHit.z, endX: fRayHit.x, endZ: fRayHit.z, handed, idx, viaFist: true };
                     updateVRBoxVisual(fRayHit.x, fRayHit.z, fRayHit.x, fRayHit.z);
                     playSfx('pickup');
-                    showToast('⬚ גרור עם אגרוף יד שמאל לסימון קבוצת יחידות!');
+                    showToast(handed === 'right' ? '⬚ מתח עם יד ימין לסימון קבוצה!' : '⬚ מתח עם יד שמאל לסימון קבוצה!');
                   }
                 } else if (!nowFist && wasFist) {
-                  handFistState[0] = false;
-                  if (vrBoxSelectState && vrBoxSelectState.viaFist) {
-                    handleVRPointerUp(0, 'left');
+                  handFistState[idx] = false;
+                  if (vrBoxSelectState && vrBoxSelectState.viaFist && vrBoxSelectState.handed === handed) {
+                    handleVRPointerUp(idx, handed);
                   }
-                } else if (nowFist && vrBoxSelectState && vrBoxSelectState.viaFist) {
+                } else if (nowFist && vrBoxSelectState && vrBoxSelectState.viaFist && vrBoxSelectState.handed === handed) {
                   const fRayHit = matchCtrl ? getHitFromRaySource(matchCtrl) : null;
                   if (fRayHit && fRayHit.type === 'ground') {
                     vrBoxSelectState.endX = fRayHit.x;
@@ -1370,13 +1372,13 @@
                     updateVRBoxVisual(vrBoxSelectState.startX, vrBoxSelectState.startZ, fRayHit.x, fRayHit.z);
                   }
                 }
-                vis.jointMat.color.setHex(nowFist ? 0x4ade80 : 0xc084fc);
-                vis.jointMat.emissive.setHex(nowFist ? 0x16a34a : 0x7e22ce);
+                vis.jointMat.color.setHex(nowFist ? 0x4ade80 : baseHandCol);
+                vis.jointMat.emissive.setHex(nowFist ? 0x16a34a : baseHandEmissive);
               }
             }
 
-            // Pinch detection with hysteresis (0.036m press, 0.052m release) — suppressed during left-hand fist box-select!
-            if (thumbTip && indexTip && !isLeftFist) {
+            // Pinch detection with hysteresis (0.036m press, 0.052m release) — suppressed while fist box-select is active on this hand!
+            if (thumbTip && indexTip && !isHandFist) {
               const dist = Math.hypot(thumbTip.x - indexTip.x, thumbTip.y - indexTip.y, thumbTip.z - indexTip.z);
               const wasPinching = handPinchState[idx];
               const pinching = wasPinching ? (dist < 0.052) : (dist < 0.036);
@@ -1443,7 +1445,7 @@
           if (controllerTips[i]) controllerTips[i].visible = !handDetected[hIdx];
           const liveHit = ctrl ? getHitFromRaySource(ctrl) : null;
           if (controllerLines[i]) {
-            const isFisting = (hIdx === 0 && handFistState[0]);
+            const isFisting = handFistState[hIdx];
             controllerLines[i].material.opacity = handDetected[hIdx] ? (liveHit && liveHit.type === 'button' ? 0.92 : 0.52) : 0.78;
             controllerLines[i].material.color.setHex(isFisting ? 0x4ade80 : (liveHit && liveHit.type === 'button' ? 0xfbbf24 : (hIdx === 1 ? 0x38bdf8 : 0xc084fc)));
             const beamLen = (liveHit && liveHit.distance) ? Math.min(5.5, Math.max(0.25, liveHit.distance)) : 5.5;
@@ -1458,7 +1460,7 @@
                 vrAimDots[i].scale.setScalar(1.35);
                 nextHoverBtn = liveHit.btn;
               } else {
-                const isFisting = (hIdx === 0 && handFistState[0]);
+                const isFisting = handFistState[hIdx];
                 vrAimDots[i].material.color.setHex(isFisting ? 0x4ade80 : (hIdx === 1 ? 0x38bdf8 : 0xc084fc));
                 vrAimDots[i].scale.setScalar(isFisting ? 1.25 : 0.9);
               }
