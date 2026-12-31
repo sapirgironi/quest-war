@@ -893,7 +893,10 @@
     const vrHands = [];
     const handVisuals = [];
     const handPinchState = [false, false];
+    const handFistState = [false, false];
     const handDetected = [false, false];
+    const vrAimDots = [];
+    let hoveredVrBtn = null;
     let handModeEnabled = true;
     let lastDetectedHandsCount = 0;
     let vrActive = false;
@@ -1024,6 +1027,16 @@
       }
     }
     setupVR();
+    for (let i = 0; i < 2; i++) {
+      const aimDot = new THREE.Mesh(
+        new THREE.SphereGeometry(0.022, 12, 12),
+        new THREE.MeshBasicMaterial({ color: i === 1 ? 0x38bdf8 : 0xc084fc, transparent: true, opacity: 0.95, depthTest: false })
+      );
+      aimDot.renderOrder = 999;
+      aimDot.visible = false;
+      scene.add(aimDot);
+      vrAimDots.push(aimDot);
+    }
 
     function worldToLocalMap(worldPt) {
       return worldRoot.worldToLocal(worldPt.clone());
@@ -1040,7 +1053,7 @@
         const btnHits = raycaster.intersectObjects(btnMeshes, false);
         if (btnHits.length) {
           const found = vrPanelButtons.find(b => b.mesh === btnHits[0].object);
-          if (found) return { type: 'button', btn: found };
+          if (found) return { type: 'button', btn: found, point: btnHits[0].point.clone(), distance: btnHits[0].distance };
         }
       }
 
@@ -1049,7 +1062,7 @@
         const hits = raycaster.intersectObject(groundMesh, false);
         if (hits.length) {
           const local = worldToLocalMap(hits[0].point);
-          return { type: 'ground', x: local.x, z: local.z };
+          return { type: 'ground', x: local.x, z: local.z, point: hits[0].point.clone(), distance: hits[0].distance };
         }
       }
       return null;
@@ -1320,8 +1333,50 @@
               } else { bp.mesh.visible = false; }
             }
 
-            // Pinch detection with hysteresis (0.036m press, 0.052m release)
-            if (thumbTip && indexTip) {
+            // Left-hand closed FIST gesture => drag glowing green 3D box-selection rectangle!
+            let isLeftFist = false;
+            if (handed === 'left' && wristDot && wristDot.visible && midMeta && midMeta.visible) {
+              const palmLen = Math.max(0.04, wristDot.position.distanceTo(midMeta.position));
+              const tipNames = ['index-finger-tip', 'middle-finger-tip', 'ring-finger-tip', 'pinky-finger-tip'];
+              let tipSum = 0, tipCnt = 0;
+              for (const tn of tipNames) {
+                const td = vis.jointDots[tn];
+                if (td && td.visible) { tipSum += td.position.distanceTo(wristDot.position); tipCnt++; }
+              }
+              if (tipCnt >= 3) {
+                const curlRatio = (tipSum / tipCnt) / palmLen;
+                const wasFist = handFistState[0];
+                const nowFist = wasFist ? (curlRatio < 1.62) : (curlRatio < 1.42);
+                isLeftFist = nowFist;
+                if (nowFist && !wasFist) {
+                  handFistState[0] = true;
+                  const fRayHit = matchCtrl ? getHitFromRaySource(matchCtrl) : null;
+                  if (fRayHit && fRayHit.type === 'ground') {
+                    vrBoxSelectState = { startX: fRayHit.x, startZ: fRayHit.z, endX: fRayHit.x, endZ: fRayHit.z, handed: 'left', idx: 0, viaFist: true };
+                    updateVRBoxVisual(fRayHit.x, fRayHit.z, fRayHit.x, fRayHit.z);
+                    playSfx('pickup');
+                    showToast('⬚ גרור עם אגרוף יד שמאל לסימון קבוצת יחידות!');
+                  }
+                } else if (!nowFist && wasFist) {
+                  handFistState[0] = false;
+                  if (vrBoxSelectState && vrBoxSelectState.viaFist) {
+                    handleVRPointerUp(0, 'left');
+                  }
+                } else if (nowFist && vrBoxSelectState && vrBoxSelectState.viaFist) {
+                  const fRayHit = matchCtrl ? getHitFromRaySource(matchCtrl) : null;
+                  if (fRayHit && fRayHit.type === 'ground') {
+                    vrBoxSelectState.endX = fRayHit.x;
+                    vrBoxSelectState.endZ = fRayHit.z;
+                    updateVRBoxVisual(vrBoxSelectState.startX, vrBoxSelectState.startZ, fRayHit.x, fRayHit.z);
+                  }
+                }
+                vis.jointMat.color.setHex(nowFist ? 0x4ade80 : 0xc084fc);
+                vis.jointMat.emissive.setHex(nowFist ? 0x16a34a : 0x7e22ce);
+              }
+            }
+
+            // Pinch detection with hysteresis (0.036m press, 0.052m release) — suppressed during left-hand fist box-select!
+            if (thumbTip && indexTip && !isLeftFist) {
               const dist = Math.hypot(thumbTip.x - indexTip.x, thumbTip.y - indexTip.y, thumbTip.z - indexTip.z);
               const wasPinching = handPinchState[idx];
               const pinching = wasPinching ? (dist < 0.052) : (dist < 0.036);
@@ -1335,20 +1390,26 @@
               vis.pinchCursor.visible = pinching;
               vis.jointMat.emissiveIntensity = pinching ? 1.25 : 0.7;
 
-              // Find tabletop hit from direct hand touch OR aiming laser ray
-              let directPt = null;
+              // Tighter direct-touch radius so distant aiming at the floating VR menu NEVER accidentally hits the floor!
               const localOnTable = worldToLocalMap(midWorld);
-              const nearTable = Math.abs(localOnTable.y) < 12;
+              const nearTable = Math.abs(localOnTable.y) < 3.5;
+              const rayHit = matchCtrl ? getHitFromRaySource(matchCtrl) : null;
+
               if (pinching && !wasPinching) {
                 handPinchState[idx] = true;
+                // 1) Direct finger tap on VR menu button
                 let hitBtn = null;
                 for (const b of vrPanelButtons) {
                   const bw = new THREE.Vector3(); b.mesh.getWorldPosition(bw);
-                  if (bw.distanceTo(midWorld) < 0.30) { hitBtn = b; break; }
+                  if (bw.distanceTo(midWorld) < 0.28) { hitBtn = b; break; }
                 }
                 if (hitBtn) {
                   playSfx('build');
                   hitBtn.action();
+                } else if (rayHit && rayHit.type === 'button') {
+                  // 2) Remote laser-ray click on floating VR menu button!
+                  playSfx('build');
+                  rayHit.btn.action();
                 } else if (nearTable) {
                   handleVRPointerDown(idx, matchCtrl || camera, { x: localOnTable.x, z: localOnTable.z }, handed);
                 } else {
@@ -1358,8 +1419,7 @@
                 handPinchState[idx] = false;
                 handleVRPointerUp(idx, handed);
               } else if (pinching) {
-                const rayHit = matchCtrl ? getHitFromRaySource(matchCtrl) : null;
-                directPt = nearTable ? { x: localOnTable.x, z: localOnTable.z } : (rayHit && rayHit.type === 'ground' ? { x: rayHit.x, z: rayHit.z } : null);
+                const directPt = nearTable ? { x: localOnTable.x, z: localOnTable.z } : (rayHit && rayHit.type === 'ground' ? { x: rayHit.x, z: rayHit.z } : null);
                 if (directPt) {
                   if (vrBoxSelectState && vrBoxSelectState.handed === handed) {
                     vrBoxSelectState.endX = directPt.x;
@@ -1374,14 +1434,46 @@
           }
         }
 
-        // Show controller tips ONLY for controllers that aren't currently replaced by bare hands
+        // Live laser-ray reticle dots, dynamic beam trimming & VR menu button hover highlight!
+        let nextHoverBtn = null;
         for (let i = 0; i < controllers.length; i++) {
           const ctrl = controllers[i];
           const cHand = (ctrl && ctrl.userData && ctrl.userData.handedness) || (i === 0 ? 'left' : 'right');
           const hIdx = cHand === 'left' ? 0 : 1;
           if (controllerTips[i]) controllerTips[i].visible = !handDetected[hIdx];
-          if (controllerLines[i]) controllerLines[i].material.opacity = handDetected[hIdx] ? 0.35 : 0.72;
+          const liveHit = ctrl ? getHitFromRaySource(ctrl) : null;
+          if (controllerLines[i]) {
+            const isFisting = (hIdx === 0 && handFistState[0]);
+            controllerLines[i].material.opacity = handDetected[hIdx] ? (liveHit && liveHit.type === 'button' ? 0.92 : 0.52) : 0.78;
+            controllerLines[i].material.color.setHex(isFisting ? 0x4ade80 : (liveHit && liveHit.type === 'button' ? 0xfbbf24 : (hIdx === 1 ? 0x38bdf8 : 0xc084fc)));
+            const beamLen = (liveHit && liveHit.distance) ? Math.min(5.5, Math.max(0.25, liveHit.distance)) : 5.5;
+            controllerLines[i].scale.z = beamLen / 5.5;
+          }
+          if (vrAimDots[i]) {
+            if (liveHit && liveHit.point) {
+              vrAimDots[i].visible = true;
+              vrAimDots[i].position.copy(liveHit.point);
+              if (liveHit.type === 'button') {
+                vrAimDots[i].material.color.setHex(0xfbbf24);
+                vrAimDots[i].scale.setScalar(1.35);
+                nextHoverBtn = liveHit.btn;
+              } else {
+                const isFisting = (hIdx === 0 && handFistState[0]);
+                vrAimDots[i].material.color.setHex(isFisting ? 0x4ade80 : (hIdx === 1 ? 0x38bdf8 : 0xc084fc));
+                vrAimDots[i].scale.setScalar(isFisting ? 1.25 : 0.9);
+              }
+            } else {
+              vrAimDots[i].visible = false;
+            }
+          }
         }
+        if (hoveredVrBtn && hoveredVrBtn !== nextHoverBtn && hoveredVrBtn.mesh) {
+          hoveredVrBtn.mesh.scale.set(1, 1, 1);
+        }
+        if (nextHoverBtn && nextHoverBtn.mesh) {
+          nextHoverBtn.mesh.scale.set(1.07, 1.07, 1.07);
+        }
+        hoveredVrBtn = nextHoverBtn;
 
         // Refresh VR menu button label live when hands connect/disconnect
         const detectedCount = (handDetected[0] ? 1 : 0) + (handDetected[1] ? 1 : 0);
@@ -1391,7 +1483,7 @@
         }
 
         // God-hand world pull/push with left hand!
-        if (worldDragState && controllers[worldDragState.idx]) {
+        if (worldDragState && !handFistState[0] && controllers[worldDragState.idx]) {
           const curW = new THREE.Vector3();
           controllers[worldDragState.idx].getWorldPosition(curW);
           const dx = curW.x - worldDragState.startHandWorld.x;
@@ -1459,7 +1551,7 @@
           worldRoot.scale.set(1, 1, 1);
           worldRoot.position.set(0, 0, 0);
           vrPanelGroup.visible = false;
-          handVisuals.forEach(v => { v.pinchCursor.visible = false; if (v.handRoot) v.handRoot.visible = false; }); handDetected[0] = false; handDetected[1] = false; lastDetectedHandsCount = 0;
+          handVisuals.forEach(v => { v.pinchCursor.visible = false; if (v.handRoot) v.handRoot.visible = false; }); handDetected[0] = false; handDetected[1] = false; handFistState[0] = false; handFistState[1] = false; lastDetectedHandsCount = 0; vrAimDots.forEach(d => { d.visible = false; }); hoveredVrBtn = null;
           cameraRig.position.set(0, 0, 0);
           scene.fog = new THREE.FogExp2(selectedMap.fog, 0.012);
           updateDesktopCamera();
